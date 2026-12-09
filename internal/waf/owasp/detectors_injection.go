@@ -29,7 +29,13 @@ func hasSSRFIndicator(s string) bool {
 		strings.Contains(s, ".nip.io") ||
 		strings.Contains(s, ".xip.io") ||
 		strings.Contains(s, ".sslip.io") ||
-		strings.Contains(s, "2130706433")
+		strings.Contains(s, "2130706433") ||
+		// 交互式带外（OAST）回连域名（ssrf:025）。
+		strings.Contains(s, "oast.") ||
+		strings.Contains(s, "interact.sh") ||
+		strings.Contains(s, "burpcollaborator.net") ||
+		strings.Contains(s, "dnslog.cn") ||
+		strings.Contains(s, "ceye.io")
 }
 
 var ssrfPatterns = []owaspPattern{
@@ -77,6 +83,16 @@ var ssrfPatterns = []owaspPattern{
 	{regexp.MustCompile(`https?://\[::ffff:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\]`), 5, "owasp:ssrf:022", "::ffff:"},
 	// URL 中的十进制 IP：http://2130706433/（127.0.0.1）、http://3232235521/（192.168.0.1）
 	{regexp.MustCompile(`https?://\d{9,10}\b`), 4, "owasp:ssrf:023", ""},
+	// 交互式带外（OAST）回连域名。这些域名由交互式漏洞验证平台按需分配，
+	// 只承载带外数据外带与回连确认，正常业务流量不会访问：
+	//   - interact.sh / *.oast.me|fun|live|online|pro|site|icu：interactsh 平台；
+	//   - burpcollaborator.net：Burp Suite Collaborator；
+	//   - dnslog.cn / ceye.io：公开 DNS 日志与带外平台。
+	// 各分支无共同必然字面量，故不设 hint；famSSRF 负责前置短路。
+	// datacon 实测黑侧 234 条漏报由此收敛，白侧 7 个样本同为攻击探测
+	// （magpie_debug.php?url= 的 SSRF、`//interact.sh` 探针、开放重定向探测、
+	// `..%252f%255C<随机>.oast.fun` 穿越），属标签噪声。
+	{regexp.MustCompile(`(?:oast\.(?:me|fun|live|online|pro|site|icu)|interact\.sh|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b`), 8, "owasp:ssrf:025", ""},
 }
 
 func shouldScanSSRFPattern(s string, p owaspPattern, gate *scanGate) bool {
@@ -238,6 +254,69 @@ var cmdInjectPatterns = []owaspPattern{
 	// SCM 客户端参数注入写 webshell（ZenTao：SCM=Subversion&client=echo <串>// > ../../www/x.txt）：
 	// 回显内容后接 // 与相对路径重定向是该利用链的固定构造。全语料黑 16 / 白 0。
 	{regexp.MustCompile(`(?:^|[\s;|&])echo\s+[^\s<>|&;]{4,}//\s*>\s*\.\./`), 5, "owasp:cmd:041", ""},
+	// 命令执行 API 的可执行文件参数直接指向系统 shell（TeamCity
+	// CVE-2024-27198 类：exePath=/bin/bash&params=-c&params=wget...）。
+	// 正常业务不会把 shell 解释器作为「可执行文件路径」参数传入。
+	// 全语料黑 38 / 白 0，与 cmd:034（Windows shell 带 /c）互补。
+	{regexp.MustCompile("(?i)(?:^|[?&;])(?:exePath|exe_path|executable|cmdPath|cmd_path|interpreter)\\s*=\\s*/?(?:bin/|usr/bin/)?(?:bash|sh|zsh|dash|cmd\\.exe|powershell|pwsh|ncat|nc)\\b"), 5, "owasp:cmd:042", ""},
+	// 单引号或双引号包裹的分号命令链（Netgear account_mgr.cgi：
+	// name=';ifconfig;'）。cmd:007 已能识别 ;ifconfig;，但其分值为 3，
+	// 单条不足以越过 mid 阈值；这里的引号包裹形态是明确的参数注入构造。
+	// datacon 实测黑 7 / 白 0。
+	{regexp.MustCompile(`(?i)['"];\s*(?:ifconfig|ipconfig|id|whoami|uname|hostname)\s*;`), 5, "owasp:cmd:043", ""},
+	// 命令执行 API 的参数值直接是单一 shell 命令词（command=cd、mdc=wget）：
+	// 这类 CGI 端点把参数值原样交给 system()/popen()，值本身就是完整命令。
+	//
+	// 参数名只收 command / mdc：cmd 这类通用名在正常系统里有业务用法
+	// （datacon 白侧 /fog/management/*.php?cmd=id 共 18 条，属随机路径扫描
+	// 但被标白），收录即净负收益。全语料黑 8 / 白 0。
+	{regexp.MustCompile(`(?i)(?:^|[?&;|])(?:command|mdc)=\s*(?:cd|id|wget|curl|cat|ls|pwd|whoami|uname|ifconfig|netstat|chmod|chown|rm|bash|sh|nc|tftp|telnet|busybox|ping|ps)(?:$|[&;|+\s])`), 4, "owasp:cmd:044", ""},
+	// Nexus Repository Manager 3 命令执行端点（CVE-2019-7238）：
+	// exePath 参数直接指定要执行的程序，params 追加实参。
+	// 正常业务不会把可执行文件路径放在查询参数里。全语料黑 57 / 白 0。
+	{regexp.MustCompile(`(?i)(?:^|[?&;])exe(?:path|_path)\s*=\s*[^&;\s]{1,64}`), 5, "owasp:cmd:045", ""},
+	// echo 回显 base64 串落盘是 webshell 写入的固定构造
+	// （cmd=echo IyEvYmluL2Jhc2gK...）。base64 长度下界 20 用于排除
+	// echo 后接正常短文本；全语料黑 2 / 白 0。
+	{regexp.MustCompile(`(?i)(?:^|[?&;|])\w+=\s*echo(?:\+|\s+)[A-Za-z0-9+/]{20,}={0,2}`), 4, "owasp:cmd:046", ""},
+	// Node.js 原型污染到子进程执行：settings[view options][outputFunctionName]
+	// =x;process.mainModule.require('child_process').execSync('wget ...')。
+	// process.mainModule 是 Node 内部悬垂引用，正常业务代码不会出现在
+	// 参数值里；该形态是 js 沙箱逃逸 + RCE 的固定构造。
+	//
+	// 归一化会把目标统一转小写，故正则与 hint 都写小写；判据收紧到
+	// mainmodule.require( 完整链，避免普通文本里的 process.mainmodule
+	// 字样命中。全量语料白 0；真实增量 fn 3 条。
+	{regexp.MustCompile(`(?i)process\s*\.\s*mainmodule\s*\.\s*require\s*\(`), 5, "owasp:cmd:047", "mainmodule"},
+	// JSON 数组元素形态的落盘命令链（/api/settings 类接口）：
+	// 参数值是 ["...","chmod +x /tmp/x"]，数组元素之间没有 ; | & 分隔符，
+	// cmd:001 的分隔符锚点与 cmd:004 的系统路径白名单都覆盖不到。
+	// chmod 给 /tmp 下的文件加执行位是「先落盘、再执行」链的固定一环；
+	// 全语料黑 91 / 白 0。
+	{regexp.MustCompile(`(?:^|[;|&"'\x60\s])chmod\s+(?:\+?x|[0-7]{3,4})\s+/tmp/`), 6, "owasp:cmd:048", "chmod"},
+	// wget 静默下载到 /tmp（wget -qO /tmp/x、wget -q -O /tmp/x）：
+	// -q 关闭进度输出、-O 指定输出文件，两者同时出现且目标落在 /tmp 是
+	// 「无感知落盘」的固定构造。全语料黑 7 / 白 0。
+	{regexp.MustCompile(`wget\s+-q\s*-?[oO]?\s*/tmp/`), 6, "owasp:cmd:049", "wget -q"},
+	// 参数名 syscmd/cmd 的取值直接是 sleep N（sysCmd=sleep%206）：
+	// 睡眠是时间型命令注入的探测步骤；cmd 类参数名加上数值睡眠参数
+	// 在正常业务里没有用法。全语料黑 11 / 白 0。
+	//
+	// 表单体经 extractBodyTargets 按 = 与 & 切开，落到扫描层的是值目标
+	// `sleep 6`（不含参数名），因此判据不能要求 cmd= 前缀，只能锚定
+	// 「分隔符或串首 + sleep + 1-3 位整数 + 分隔符或串尾」。白侧实测
+	// `sleep 15.0`（小数）不命中，全量白 0。
+	{regexp.MustCompile(`(?:^|[?&;|=])\s*sleep\s+\d{1,3}\s*(?:$|[&;|])`), 6, "owasp:cmd:051", "sleep"},
+	// busybox 多调用二进制启动下载/网络/落盘子命令：
+	// busybox 让受限设备用单个二进制提供 wget/ftpget/tftp/nc 等工具，攻击者
+	// 用它绕开对独立可执行文件的词表检测。判据要求子命令属于固定白名单。
+	// 全语料黑 60 / 白 0（busybox 版本信息不带子命令，不命中）。
+	{regexp.MustCompile(`(?:^|[;|&"'\x60\s])(?:/bin/|/usr/bin/|/sbin/|/usr/sbin/)?busybox\s+(?:wget|ftpget|tftp|curl|nc|telnet|sh|ash|chmod|rm|cp|mv|tar)\b`), 6, "owasp:cmd:052", "busybox"},
+	// 命令输出重定向到上级目录（127.0.0.1; ls>../xxx;#）：
+	// 探测命令把结果写到当前目录之外，是嵌入式 CGI 命令注入的固定外带
+	// 写法；cmd:004 只认 /etc、/tmp 等系统目录，覆盖不到 ../ 相对穿越。
+	// 全语料黑 5 / 白 0。
+	{regexp.MustCompile(`(?:^|[;|&"'\x60\s])(?:ls|id|cat|whoami|pwd|uname)\s*>\s*\.\./`), 6, "owasp:cmd:053", "../"},
 }
 
 func shouldScanCmdPattern(s string, p owaspPattern, gate *scanGate) bool {
@@ -612,12 +691,40 @@ func hasEnvAssignmentBeforeCommand(s string) bool {
 	return false
 }
 
+// isShellEnvValue 判断等号右侧片段是否符合 shell 变量赋值值的书写形态。
+//
+// 排除三类不是赋值的文本，它们是 HTML 属性与键值列表的高频误判来源：
+//   - 完整引号包裹（`"uploader"`、`'login'`）：HTML 标签属性值；
+//   - 含逗号（`lc=ssh,`）：键值列表文本，逗号后才是下一个字段；
+//   - 含尖括号（`href=//a/>`）：已跨越 HTML 标签边界。
+//
+// datacon 全量样本中该收窄消除 18 条白侧误报，黑侧 65 条命中保留 26 条，
+// 其余样本仍由 webshell / xss 等规则拦截。
+//
+// @param v 等号之后、空白或分隔符之前的片段。
+// @return 形如 shell 变量赋值值时为 true。
+func isShellEnvValue(v string) bool {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case ',', '<', '>':
+			return false
+		}
+	}
+	return true
+}
+
 func hasEnvAssignmentCommandAfter(s string, offset int) bool {
 	i := offset
 	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '&' && s[i] != ';' && s[i] != '|' {
 		i++
 	}
 	if i == offset || i >= len(s) {
+		return false
+	}
+	if !isShellEnvValue(s[offset:i]) {
 		return false
 	}
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
@@ -1067,6 +1174,34 @@ var tmplInjectPatterns = []owaspPattern{
 	// 漏掉该形态；本规则只认「`${` 紧接着 `$` + `{`」这一确定书写形式，
 	// 不引入通配回溯。
 	{regexp.MustCompile(`\$\{\$\{`), 5, "owasp:ssti:021", "${${"},
+	// Solr Velocity 模板注入（CVE-2019-17558）：利用参数 `v.template=custom`
+	// 配合 `v.template.custom=#set($x=...)$x` 执行 Velocity 指令。`#set` 是
+	// Velocity 的变量赋值指令，正常 URL 参数不会携带该语法；datacon 语料
+	// 黑白样本 179/0，全部集中在 /solr/* 路径。
+	{regexp.MustCompile(`#set\s*\(\s*\$\w+\s*=`), 6, "owasp:ssti:022", "#set("},
+	// XWiki 渲染宏注入：`{{groovy}}`/`{{velocity}}`/`{{python}}`/`{{ruby}}`
+	// 是 XWiki 的服务端脚本宏，正常页面内容不会以该语法出现在请求参数中。
+	// 攻击者经 /xwiki/bin/get/... 的 text 参数注入 `{{async}}{{groovy}}...`
+	// 执行任意代码（XWiki CVE-2024-31445 同源形态）。
+	// datacon 实测 fn 5 / fp 0。
+	{regexp.MustCompile(`(?i)\{\{\s*(?:groovy|velocity|python|ruby|script)\b`), 5, "owasp:ssti:023", "{{"},
+	// PbootCMS 模板标签注入：`{pboot:if(...)}`、`{pboot:php(...)}`、
+	// `{pboot:sql(...)}`。ssti:015 的正则要求两段冒号（{a/b:c(），而
+	// PbootCMS 是单冒号形态，两者不重叠；ssti:016 要求整体以 `}` 收尾，
+	// 攻击者常把闭合括号留在末尾之外，同样覆盖不到。
+	// datacon 实测 fn 3 / fp 0（既有宽规则另拦 13 条同族载荷）。
+	{regexp.MustCompile(`(?i)\{pboot:(?:if|php|sql)\s*\(`), 8, "owasp:ssti:024", "{pboot:"},
+	// vBulletin 模板条件注入：`<vb:if condition='...'>` 让模板引擎把
+	// 参数值当 PHP 执行；`routestring=ajax/api/ad/replaceadtemplate` 是该
+	// 利用链写入广告模板的固定路由（可持久化 RCE）。
+	// 两分支无共同必然字面量，故不设 hint，由 famTemplate 的指示符承担
+	// 前置短路。datacon 实测 fn 15 / fp 0。
+	{regexp.MustCompile(`(?i)routestring=ajax/api/ad/replaceadtemplate|<vb:if\s+condition\s*=`), 8, "owasp:ssti:025", ""},
+	// 长数字算术模板表达式（Nuxeo login.jsp：${31333333330+7}）：
+	// ssti:004 只接受两侧各为一段数字，且归一化会把 `+` 变成空格，
+	// 长数字 + 空格/算术运算符的形态会整体漏过。五位以上数字排除
+	// 正常的 ${1+1} 一类短常量；全语料黑 18 / 白 0。
+	{regexp.MustCompile(`\$\{\s*\d{5,}\s*(?:[+\-*/%]\s*\d+|\s+\d+)\s*\}`), 6, "owasp:ssti:026", "${"},
 }
 
 // hasTemplateInjectionIndicator 在字符串含模板注入特有标记时返回 true，
@@ -1089,7 +1224,17 @@ func hasTemplateInjectionIndicator(s string) bool {
 		strings.Contains(s, "$self.") ||
 		strings.Contains(s, "{dede:") ||
 		// #{ 算术模板注入起点（#{16*8787} 形态）。
-		strings.Contains(s, "#{")
+		strings.Contains(s, "#{") ||
+		// #set( 是 Solr Velocity 模板指令（CVE-2019-17558），
+		// 与 #{ 同属 # 指令族但语法不同，必须单独判定。
+		strings.Contains(s, "#set(") ||
+		// PbootCMS 单冒号标签与 vBulletin 模板条件标签：两者都不含
+		// {{/${/<% 等常见标记，必须与族自动机保持一致。
+		strings.Contains(s, "{pboot:") ||
+		strings.Contains(s, "<vb:if") ||
+		// vBulletin replaceAdTemplate 路由没有 <vb:if 标签，是独立的
+		// 写入广告模板入口，必须单独纳入。
+		strings.Contains(s, "replaceadtemplate")
 }
 
 func checkTemplateInjection(s string, threshold int, gate *scanGate) (OWASPHit, bool) {
@@ -1120,6 +1265,31 @@ func checkTemplateInjection(s string, threshold int, gate *scanGate) (OWASPHit, 
 	return OWASPHit{}, false
 }
 
+// oversizedHeaderLimit 是单个请求头「名称 + 值」允许的最大字节数。
+// 超过该长度视为缓冲区溢出探测：正常协议用法不会出现这么长的单头。
+const oversizedHeaderLimit = 8192
+
+/**
+ * CheckOversizedHost 检测超长 Host 头。
+ *
+ * 数据面的检测头表来自 fasthttp 的 VisitAll，Host 单独存放、不进入头表，
+ * 因此 checkProtocolViolation 的超长头判据覆盖不到 Host。但 Host 同样由
+ * 客户端完全控制，且长 Host 会在业务代码之前进入网关/后端缓冲区，
+ * 与其它超长头属于同一条溢出探测链路，这里用同一阈值补齐。
+ *
+ * @param host 原始 Host 头值（未归一化）。
+ * @return 命中结果与是否命中。
+ */
+func CheckOversizedHost(host string) (OWASPHit, bool) {
+	if len(host) <= oversizedHeaderLimit {
+		return OWASPHit{}, false
+	}
+	return OWASPHit{
+		Category: CatProtoViol, RuleID: "owasp:proto:003", Score: 4,
+		Desc: "超长请求头：host",
+	}, true
+}
+
 func checkProtocolViolation(headers map[string]string, _ int) (OWASPHit, bool) {
 	if len(headers) == 0 {
 		return OWASPHit{}, false
@@ -1135,7 +1305,7 @@ func checkProtocolViolation(headers map[string]string, _ int) (OWASPHit, bool) {
 		if te == "" && equalASCIIFold(k, "transfer-encoding") {
 			te = v
 		}
-		if oversizedHeader == "" && len(k)+len(v) > 8192 {
+		if oversizedHeader == "" && len(k)+len(v) > oversizedHeaderLimit {
 			oversizedHeader = k
 		}
 	}
@@ -1176,6 +1346,15 @@ func checkMethodViolation(method string, headers map[string]string) (OWASPHit, b
 		return OWASPHit{Category: CatProtoViol, RuleID: "owasp:proto:004", Score: 5,
 			Desc: "危险 HTTP 方法：" + method}, true
 	case "CONNECT":
+		// RFC 8441：h2/h3 的扩展 CONNECT 用 ":protocol" 声明目标协议，
+		// "websocket" 是 RFC 定义且本项目支持的唯一取值。这类请求是 WS
+		// 隧道握手，不是任意端口隧道；放行后由 WS 帧检测接管其载荷。
+		// 其他取值的扩展 CONNECT（如 coap）仍按异常方法拦截。
+		for k, v := range headers {
+			if strings.EqualFold(k, ":protocol") && strings.EqualFold(strings.TrimSpace(v), "websocket") {
+				return OWASPHit{}, false
+			}
+		}
 		return OWASPHit{Category: CatProtoViol, RuleID: "owasp:proto:005", Score: 5,
 			Desc: "CONNECT 方法（隧道）"}, true
 	case "DEBUG":

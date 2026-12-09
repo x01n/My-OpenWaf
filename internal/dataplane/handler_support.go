@@ -138,6 +138,50 @@ func applyLuaResponse(c *app.RequestContext, result action.Result, statusCode in
 	return true
 }
 
+/**
+ * scriptAllowServesLocalResponse 报告 allow 裁决是否携带了本地响应内容。
+ *
+ * allow 不是终止动作。若携带 status_code / response_body 的 allow 直接进入
+ * 上游代理，这些字段会被静默丢弃，脚本只能“拦截”而不能“接管后放行”。
+ * 裸 allow（两个字段都为空）仍按放行语义走上游。
+ *
+ * @param result 脚本请求阶段的裁决
+ * @return 需要由脚本直接生成本地响应时为 true
+ */
+func scriptAllowServesLocalResponse(result action.Result) bool {
+	if !result.Matched || action.Normalize(result.Type) != action.Allow {
+		return false
+	}
+	return result.ResponseBody != nil || result.StatusCode > 0
+}
+
+/**
+ * writeScriptLocalResponse 把脚本自带的本地响应写入 Hertz 响应。
+ *
+ * 状态码优先取脚本声明，未声明时按 HTTP 200 生成；未声明 Content-Type 时
+ * 使用 text/plain，避免 Hertz 按空类型推断。
+ *
+ * @param c Hertz 请求上下文
+ * @param result 携带本地响应内容的裁决
+ * @return 实际写入的状态码
+ */
+func writeScriptLocalResponse(c *app.RequestContext, result action.Result) int {
+	statusCode := result.EffectiveStatusCode(http.StatusOK)
+	if result.SetHeaders != nil {
+		for key, value := range *result.SetHeaders {
+			c.Response.Header.Set(key, value)
+		}
+	}
+	if result.ResponseBody != nil && len(*result.ResponseBody) > 0 {
+		if len(c.Response.Header.ContentType()) == 0 {
+			c.Response.Header.SetContentType("text/plain; charset=utf-8")
+		}
+		c.SetBodyString(*result.ResponseBody)
+	}
+	c.SetStatusCode(statusCode)
+	return statusCode
+}
+
 func isUnsafeRequestMethod(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
@@ -149,6 +193,50 @@ func isUnsafeRequestMethod(method string) bool {
 
 func pickUpstream(urls []string, pool *upstream.Pool, next func(uint32) uint32) (string, bool) {
 	return upstream.PickByProtocolPreference(urls, pool, next)
+}
+
+/**
+ * pickForwardingUpstream 应用站点路径转发规则选择本次请求的上游。
+ *
+ * 命中规则时：
+ *   - 把剥离前缀后的路径挂到请求上下文，转发层据此改写上游路径；
+ *   - 把规则级上游覆盖（Host、TLS、mTLS）合并进传入的 SiteRuntime 副本；
+ *   - 只在规则自己的上游列表中选取，不退避站点默认上游——命中规则后
+ *     回退默认上游会把剥离前缀的请求发到错误后端。
+ *
+ * @param c Hertz 请求上下文。
+ * @param rt 本次请求的 SiteRuntime 副本（会被就地合并规则覆盖）。
+ * @param requestPath 客户端请求路径（不含查询串）。
+ * @param pool 上游健康池。
+ * @param next 轮询计数器函数。
+ * @return 选中的上游地址与是否可用。
+ */
+func pickForwardingUpstream(c *app.RequestContext, rt *snapshot.SiteRuntime, requestPath string, pool *upstream.Pool, next func(uint32) uint32) (string, bool) {
+	if rt == nil {
+		return "", false
+	}
+	rule := rt.MatchForwardingRule(requestPath)
+	if rule == nil {
+		return pickUpstream(rt.UpstreamURLs, pool, next)
+	}
+	if forwardPath, ok := store.StripSiteForwardingPrefix(requestPath, rule.PathPrefix); ok {
+		proxy.ContextWithForwardPath(c, forwardPath)
+	}
+	applyForwardingRuleOverrides(rt, rule)
+	return pickUpstream(rule.UpstreamURLs, pool, next)
+}
+
+// applyForwardingRuleOverrides 把规则级上游配置覆盖到 SiteRuntime 副本。
+// 覆盖后的字段直接参与 transport 池键、TLS 握手参数与 Host 头生成。
+func applyForwardingRuleOverrides(rt *snapshot.SiteRuntime, rule *snapshot.ForwardingRule) {
+	rt.Site.UpstreamHost = rule.UpstreamHost
+	rt.Site.UpstreamTLSSkipVerify = rule.UpstreamTLSSkipVerify
+	rt.Site.UpstreamTLSServerName = rule.UpstreamTLSServerName
+	rt.Site.UpstreamTLSClientCertDER = rule.UpstreamTLSClientCertDER
+	rt.Site.UpstreamTLSClientCertKey = rule.UpstreamTLSClientCertKey
+	rt.Site.UpstreamTLSClientCertSet = rule.UpstreamTLSClientCertSet
+	rt.Site.UpstreamTLSClientCertBad = rule.UpstreamTLSClientCertBad
+	rt.Site.UpstreamTLSClientCertFP = rule.UpstreamTLSClientCertFP
 }
 
 func tryRecordAppRouteResource(c *app.RequestContext, opts Options, rt *snapshot.SiteRuntime, sn *snapshot.Snapshot, reqCtx *pipeline.RequestCtx, clientIP net.IP, statusCode int, isLocalResponse bool, responseBody []byte, upstreamHeader http.Header) {
@@ -310,6 +398,49 @@ func requestProtocol(c *app.RequestContext) string {
 		return "https"
 	}
 	return "http"
+}
+
+/**
+ * inboundMetricsProtocol 返回仅用于传输层指标归集的协议分类。
+ *
+ * h3 的流计数由 h3 监听完成（那里能读真实 QUIC 连接状态），数据面只补
+ * h2：h3 回环请求的协议头是 HTTP/1.1，但携带内部 h3 标记，若这里也把
+ * 它算成 h2 会让两条计数同时增长。
+ *
+ * 只读请求头协议与内部 h3 标记，不做 TLS 指纹探测，热路径开销是一次
+ * 字符串比较。
+ *
+ * @param c 当前请求上下文，可为 nil。
+ * @return "h2"，或空串表示不需要计入传输层流指标。
+ */
+func inboundMetricsProtocol(c *app.RequestContext) string {
+	if c == nil || isInternalHTTP3Request(c) {
+		return ""
+	}
+	switch normalizeHTTPProtocol(c.Request.Header.GetProtocol()) {
+	case "h2", "h2c":
+		return "h2"
+	default:
+		return ""
+	}
+}
+
+/**
+ * reqInboundProtocol 报告 WAF 视角的入站应用层协议名，供脚本
+ * runtime.protocol 使用：h3 经内部标记识别（回环注入并已校验），h2 经
+ * 请求协议头识别（含 h2c），其余一律 h1。空指针安全的合成路径返回 h1。
+ *
+ * @param c Hertz 请求上下文，可为 nil。
+ * @return "h1" / "h2" / "h3"。
+ */
+func reqInboundProtocol(c *app.RequestContext) string {
+	if hasInternalHTTP3Marker(c) {
+		return "h3"
+	}
+	if inboundMetricsProtocol(c) == "h2" {
+		return "h2"
+	}
+	return "h1"
 }
 
 func normalizeHTTPProtocol(proto string) string {

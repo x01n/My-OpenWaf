@@ -605,6 +605,103 @@ func writeAntiReplayActionResponse(c *app.RequestContext, opts Options, sn *snap
 }
 
 /**
+ * prepareResponseStageChallengeResponse 清理上游留在上下文里的响应语义头。
+ *
+ * 响应阶段的挑战裁决发生在上游响应已经写入 c.Response 之后：proxy 只置空
+ * 响应体并回传挑战类型，不会撤销上游写下的头。原样渲染挑战页会把上游的
+ * 会话 Cookie 带给客户端，并留下与实际内容不符的编码与长度声明，使挑战页
+ * 无法正常显示。
+ *
+ * 只删除代表「上游这一份响应」的头；挑战页自身的 Content-Type、Cache-Control
+ * 与 X-Request-ID 由渲染器写入，不在本函数范围内。
+ *
+ * @param c 请求上下文。
+ */
+func prepareResponseStageChallengeResponse(c *app.RequestContext) {
+	if c == nil {
+		return
+	}
+	for _, header := range []string{
+		"Set-Cookie",
+		"Set-Cookie2",
+		"Content-Encoding",
+		"Content-Length",
+		"Content-Range",
+		"Accept-Ranges",
+		"ETag",
+		"Digest",
+		"Content-Digest",
+		"Content-MD5",
+		"Last-Modified",
+		"Location",
+		"Refresh",
+	} {
+		c.Response.Header.Del(header)
+	}
+}
+
+/**
+ * renderResponseStageChallenge 在响应阶段按挑战类型渲染具体挑战页。
+ *
+ * 响应阶段脚本的 challenge 家族裁决由 proxy 短路并回传规范化后的类型，真正
+ * 的页面渲染落在持有挑战管理器的数据面。本函数复用请求阶段同一套分发模板，
+ * 保证「按动作渲染具体挑战类型」的契约在请求期与响应期一致：captcha 走图形
+ * 验证、shield 走 5 秒盾、chain 走链式首步、其余（含泛化 challenge）走通用
+ * JS 挑战页。管理器缺失或快照不可用时回退到通用挑战页，而不是渲染通用状态码页。
+ *
+ * @param c 请求上下文。
+ * @param opts 数据面选项，提供挑战管理器与监听绑定。
+ * @param sn 快照，提供页面配置与防护开关；可为 nil，此时按零值页面配置渲染。
+ * @param rt 站点运行时，提供站点标识与客户端 IP 解析策略。
+ * @param reqID 请求标识。
+ * @param challengeType 规范化后的挑战动作名。
+ * @param statusCode 挑战响应状态码。
+ */
+func renderResponseStageChallenge(c *app.RequestContext, opts Options, sn *snapshot.Snapshot, rt *snapshot.SiteRuntime, reqID, challengeType string, statusCode int) {
+	if c == nil || rt == nil {
+		return
+	}
+	if sn == nil {
+		sn = &snapshot.Snapshot{}
+	}
+	bind := listenerBind(c)
+	if bind == "" {
+		bind = opts.Bind
+	}
+	host := string(c.Host())
+	binding := challengeSessionBindingForSite(rt.Site.ID, host, bind)
+	renderChallengeFallback := func() {
+		pages.WriteChallengeResponse(c, reqID, rt, sn.Protection.ShieldEnableEnvCheck, statusCode,
+			sn.ChallengePage, challengeTokenClaims(c, rt))
+	}
+	switch action.Type(challengeType) {
+	case action.CaptchaChallenge:
+		if opts.CaptchaManager != nil {
+			captchaType := effectiveCaptchaType(action.Result{}, rt, sn)
+			challenge.WriteCaptchaChallengeResponse(c, reqID, opts.CaptchaManager, captchaType,
+				sn.Protection.ShieldEnableEnvCheck, binding, statusCode, sn.CaptchaPage)
+			return
+		}
+		renderChallengeFallback()
+	case action.ShieldChallenge:
+		if opts.ShieldManager != nil {
+			origURL := string(c.Request.URI().RequestURI())
+			opts.ShieldManager.WriteShieldChallengeResponse(c, reqID, origURL, requestProtocol(c), binding, statusCode)
+			return
+		}
+		renderChallengeFallback()
+	case action.ChainChallenge:
+		if opts.ChainManager != nil {
+			challenge.WriteChainChallengeResponse(c, reqID, opts.ChainManager, binding, statusCode)
+			return
+		}
+		renderChallengeFallback()
+	default:
+		renderChallengeFallback()
+	}
+}
+
+/**
  * recordChallengeFailure 在服务端记录一次挑战验证失败。
  *
  * 三个 verify 端点原先失败即裸 redirect，服务端不留任何计数，客户端可无限重试。

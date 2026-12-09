@@ -15,6 +15,7 @@ import (
 
 	"My-OpenWaf/internal/admin/shared"
 	"My-OpenWaf/internal/admin/system/sitescope"
+	"My-OpenWaf/internal/pluginenv"
 	snapshotpkg "My-OpenWaf/internal/snapshot"
 	luapluginstore "My-OpenWaf/internal/store/luaplugin"
 	"My-OpenWaf/internal/store/repository"
@@ -400,7 +401,7 @@ func ValidateLuaPlugin() app.HandlerFunc {
 		}
 		stage := luaplugin.Stage(strings.TrimSpace(req.Stage))
 		if !stage.Valid() {
-			c.JSON(400, map[string]string{"error": "stage must be pre or post"})
+			c.JSON(400, map[string]string{"error": "stage must be pre, post, response or review"})
 			return
 		}
 		item := luapluginstore.LuaPlugin{Name: "<lua-plugin-validate>", Stage: string(stage), Source: req.Source, Enabled: true}
@@ -455,7 +456,7 @@ func DryRunLuaPlugin() app.HandlerFunc {
 		}
 		stage := luaplugin.Stage(strings.TrimSpace(req.Stage))
 		if !stage.Valid() {
-			c.JSON(400, map[string]string{"error": "stage must be pre or post"})
+			c.JSON(400, map[string]string{"error": "stage must be pre, post, response or review"})
 			return
 		}
 
@@ -483,16 +484,66 @@ func DryRunLuaPlugin() app.HandlerFunc {
 			TLSSNI:      req.Request.TLSSNI,
 			Phase:       req.Request.Phase,
 			Action:      req.Request.Action,
+			Env:         buildDryRunPluginEnv(req.Request.SiteID, req.Request.Host, stage),
 		}
 		populateDryRunQuery(&req, &view)
 		if stage == luaplugin.StagePre {
 			view.Phase = ""
 			view.Action = ""
 		}
+		if stage == luaplugin.StageReview {
+			// 复核试运行：样例请求的 phase/action 视为原始终态，脚本可据此
+			// 验证 verdict 分支；其余终态字段在试运行里没有数据来源，保持零值。
+			view.Verdict = luaplugin.VerdictView{
+				Matched: true,
+				Phase:   req.Request.Phase,
+				Action:  req.Request.Action,
+			}
+		}
 
 		// dry-run 必须与线上 Redis/KV 完全隔离。nil 后端会让 ctx.kv.available()
 		// 固定为 false，避免试运行修改生产计数、影响限速或污染跨请求状态。
 		c.JSON(200, luaplugin.DryRunNContext(ctx, stage, req.Source, view, nil, timeout, req.Iterations))
+	}
+}
+
+/**
+ * buildDryRunPluginEnv 为试运行构造最小可用环境骨架。
+ *
+ * 只填充样例请求里确实存在的字段与宿主确定的运行时参数，其余保持零值：
+ * 试运行没有站点快照、Geo 解析器与上游配置，伪造这些数据会让用户在预览里
+ * 看到线上永远不会出现的值。空 upstream.urls 仍由 pluginenv.Upstream 的
+ * 序列化保证是空数组，脚本的 #ctx.env.upstream.urls 判定因此始终可用。
+ *
+ * UnixTime 补真实当前时间：Lua 沙箱没有时钟，脚本的时间窗口判断必须依赖
+ * 该字段，dry-run 里固定为 0 会让此类逻辑的预览结果与线上完全脱节。
+ * protocol 保持空串：试运行是合成上下文，没有真实入站协议，伪造
+ * "h1"/"h2"/"h3" 会让用户看到线上不会出现的值。
+ *
+ * @param siteID 样例请求携带的站点 ID。
+ * @param host 样例请求携带的 Host。
+ * @param stage 脚本所属阶段。
+ * @return 供试运行脚本读取的环境骨架。
+ */
+func buildDryRunPluginEnv(siteID uint, host string, stage luaplugin.Stage) pluginenv.Env {
+	phase := "lua_pre"
+	switch stage {
+	case luaplugin.StagePost:
+		phase = "lua_post"
+	case luaplugin.StageResponse:
+		phase = "lua_response"
+	case luaplugin.StageReview:
+		phase = "lua_review"
+	}
+	return pluginenv.Env{
+		Site: pluginenv.Site{ID: siteID, Host: host},
+		Runtime: pluginenv.Runtime{
+			Stage:         string(stage),
+			Phase:         phase,
+			RequestID:     "dry-run",
+			ServerVersion: pluginenv.ServerVersion(),
+			UnixTime:      time.Now().Unix(),
+		},
 	}
 }
 
@@ -542,8 +593,8 @@ func applyLuaPluginRequest(item *luapluginstore.LuaPlugin, req luaPluginRequest,
 	}
 
 	if stage := strings.TrimSpace(req.Stage); stage != "" {
-		if !luapluginstore.ValidLuaStage(stage) {
-			return "stage must be pre or post"
+		if !luaplugin.Stage(stage).Valid() {
+			return "stage must be pre, post, response or review"
 		}
 		item.Stage = stage
 	} else if creating {

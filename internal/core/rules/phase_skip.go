@@ -35,13 +35,30 @@ func NewSkipByPathPhase(inner pipeline.Phase, paths []string) pipeline.Phase {
 	return &skipByPathPhase{inner: inner, paths: paths}
 }
 
+/**
+ * OriginalRequestPath 返回改写前的不可变入站路径。
+ *
+ * 请求阶段插件可以改写 ctx.Path；OriginalPath 由数据面在入站时固定，供阶段
+ * 跳过匹配与脚本视图读取「这个请求最初打向哪里」。旧调用方与合成上下文
+ * 可能不填 OriginalPath，此时回退当前 Path，与既有跳过匹配口径一致。
+ *
+ * @param ctx 请求上下文，可为 nil。
+ * @return 原始入站路径；ctx 为 nil 时返回空串。
+ */
+func OriginalRequestPath(ctx *pipeline.RequestCtx) string {
+	if ctx == nil {
+		return ""
+	}
+	if ctx.OriginalPath != "" {
+		return ctx.OriginalPath
+	}
+	return ctx.Path
+}
+
 func (p *skipByPathPhase) Name() string { return p.inner.Name() }
 
 func (p *skipByPathPhase) Execute(ctx *pipeline.RequestCtx) (action.Result, bool) {
-	originalPath := ctx.OriginalPath
-	if originalPath == "" {
-		originalPath = ctx.Path
-	}
+	originalPath := OriginalRequestPath(ctx)
 	if owasp.MatchPathList(originalPath, p.paths) && owasp.MatchPathList(ctx.Path, p.paths) {
 		return action.Pass(), false
 	}

@@ -2,10 +2,13 @@ package luaplugin
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"My-OpenWaf/internal/pluginenv"
 )
 
 /**
@@ -18,6 +21,8 @@ type scriptSet struct {
 	revision uint64
 	pre      []*Script
 	post     []*Script
+	response []*Script
+	review   []*Script
 }
 
 /**
@@ -49,6 +54,10 @@ type Engine struct {
 
 	pool *vmPool
 	log  *slog.Logger
+	// saturatedOnce 保证状态机饱和的告警进程内只写一次，与 jsplugin 的
+	// recordSaturation 口径一致：饱和是容量问题而非脚本缺陷，逐请求告警
+	// 只会把数据面日志和脚本失败记录一起污染。
+	saturatedOnce sync.Once
 }
 
 // NewEngine 创建插件引擎。kv 可为 nil，此时脚本侧 kv.available() 返回 false。
@@ -71,6 +80,44 @@ func (e *Engine) SetKV(kv KVBackend) {
 }
 
 /**
+ * SetExecutionConcurrency 设置同时存活的脚本状态机上限。
+ *
+ * 状态机不可复用（标准库与 _G 是可变对象，无法可靠复原），因此这里限制的
+ * 不是复用池大小，而是「同时创建的状态机数」。达到上限时调用方会软等待
+ * 一个脚本执行窗口，等不到则该次脚本不判定并放行——与 JavaScript 执行槽
+ * 的饱和语义一致。
+ *
+ * 排队预算的优先级与 jsplugin 槽池一致：slotWait > 调用方脚本超时 > 内置
+ * 兜底。线上装配传 0，即「排队不超过该脚本一次执行窗口」。
+ *
+ * 必须在请求开始前调用（装配期）；运行期热替换会与在途请求的额度计数
+ * 竞争，故内部用 reloadMu 串行化，且只在池未被使用时才有意义。
+ *
+ * @param capacity 同时存活的状态机上限；<=0 表示不限制（历史行为）。
+ * @param slotWait 饱和时的软等待预算；<=0 时按脚本超时与内置兜底取值。
+ */
+func (e *Engine) SetExecutionConcurrency(capacity int, slotWait time.Duration) {
+	if e == nil {
+		return
+	}
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+	e.pool = newLimitedVMPool(capacity, slotWait)
+}
+
+/**
+ * ExecutionConcurrency 返回当前状态机并发上限；0 表示不限流。
+ *
+ * 供管理端自检与测试断言，不参与热路径。
+ */
+func (e *Engine) ExecutionConcurrency() int {
+	if e == nil || e.pool == nil {
+		return 0
+	}
+	return e.pool.capacity
+}
+
+/**
  * Reload 用新的脚本集合整体替换现有集合。
  *
  * 按 stage 预先分桶，避免每请求都过滤一遍。
@@ -79,7 +126,7 @@ func (e *Engine) Reload(scripts []*Script) {
 	if e == nil {
 		return
 	}
-	var pre, post []*Script
+	var pre, post, response, review []*Script
 	for _, s := range scripts {
 		if s == nil {
 			continue
@@ -96,11 +143,15 @@ func (e *Engine) Reload(scripts []*Script) {
 			pre = append(pre, s)
 		case StagePost:
 			post = append(post, s)
+		case StageResponse:
+			response = append(response, s)
+		case StageReview:
+			review = append(review, s)
 		}
 	}
 	e.reloadMu.Lock()
 	revision := e.generation.Add(1)
-	e.scripts.Store(&scriptSet{revision: revision, pre: pre, post: post})
+	e.scripts.Store(&scriptSet{revision: revision, pre: pre, post: post, response: response, review: review})
 	e.reloadMu.Unlock()
 }
 
@@ -150,10 +201,18 @@ func (e *Engine) scriptsFor(stage Stage) []*Script {
 	if set == nil {
 		return nil
 	}
-	if stage == StagePre {
+	switch stage {
+	case StagePre:
 		return set.pre
+	case StagePost:
+		return set.post
+	case StageResponse:
+		return set.response
+	case StageReview:
+		return set.review
+	default:
+		return nil
 	}
-	return set.post
 }
 
 /**
@@ -171,10 +230,18 @@ func (e *Engine) HasScripts(stage Stage) bool {
 	if set == nil {
 		return false
 	}
-	if stage == StagePre {
+	switch stage {
+	case StagePre:
 		return len(set.pre) > 0
+	case StagePost:
+		return len(set.post) > 0
+	case StageResponse:
+		return len(set.response) > 0
+	case StageReview:
+		return len(set.review) > 0
+	default:
+		return false
 	}
-	return len(set.post) > 0
 }
 
 /**
@@ -187,12 +254,57 @@ func (e *Engine) HasScripts(stage Stage) bool {
  * 失败即跳过：单个脚本报错、超时或 panic 都只记日志并继续下一个，
  * 绝不因自定义策略故障导致请求判定失败——这是数据面的可用性底线。
  *
+ * pre/post 阶段要求 KV 后端可用（历史语义：脚本允许跨请求存储，不可用
+ * 时整阶段 fail-open）。响应阶段不走这条门禁，见 EvaluateResponse。
+ *
  * @param ctx   请求 context，取消会中断脚本。
  * @param stage 执行阶段。
  * @param req   请求视图。
  * @return 首个非空的判定/改写；无脚本产出时返回零值。
  */
 func (e *Engine) Evaluate(ctx context.Context, stage Stage, req RequestView) Decision {
+	return e.evaluate(ctx, stage, req, true)
+}
+
+/**
+ * EvaluateResponse 执行响应阶段脚本并返回首个「有内容」的结果。
+ *
+ * 与 Evaluate 的差异只有一处：不要求 KV 可用。响应阶段的核心用途是阻断
+ * 与改写响应，若因 Redis 故障整段不执行，脚本级响应策略会随缓存一起失效，
+ * 这与其「最后一道防线」的定位冲突。KV 不可用时 ctx.kv.available() 为
+ * false、读写返回 nil/false，脚本仍可完成判定。
+ *
+ * @param ctx 请求 context，取消会中断脚本。
+ * @param req 响应阶段请求视图（Response 字段必须是真实上游响应）。
+ * @return 首个非空的判定/改写；无脚本产出时返回零值。
+ */
+func (e *Engine) EvaluateResponse(ctx context.Context, req RequestView) Decision {
+	if e == nil {
+		return Decision{}
+	}
+	return e.evaluate(ctx, StageResponse, req, false)
+}
+
+/**
+ * EvaluateReview 执行复核阶段脚本并返回首个「有内容」的结果。
+ *
+ * 与 EvaluateResponse 同理不要求 KV 可用：复核发生在请求已被拦截之后，
+ * Redis 故障不应让已知误报继续被拦截。脚本通常按视图里的 Verdict
+ * （原终态信息）做正则匹配，返回 {action="allow"} 表示放行。
+ *
+ * @param ctx 请求 context，取消会中断脚本。
+ * @param req 复核阶段请求视图（Verdict 必须是原终态信息）。
+ * @return 首个非空的判定/改写；无脚本产出时返回零值。
+ */
+func (e *Engine) EvaluateReview(ctx context.Context, req RequestView) Decision {
+	if e == nil {
+		return Decision{}
+	}
+	return e.evaluate(ctx, StageReview, req, false)
+}
+
+// evaluate 是 pre/post/response 三个阶段的公共执行体。
+func (e *Engine) evaluate(ctx context.Context, stage Stage, req RequestView, requireKV bool) Decision {
 	if e == nil {
 		return Decision{}
 	}
@@ -214,7 +326,7 @@ func (e *Engine) Evaluate(ctx context.Context, stage Stage, req RequestView) Dec
 	// 只有支持 context 的 KV 后端才能安全参与请求级 Lua 执行。
 	// legacy 同步接口无法响应取消或脚本超时，按不可用处理并保持 fail-open。
 	contextual, supportsContext := kv.(ContextKVBackend)
-	if !supportsContext || !contextual.AvailableContext(ctx) {
+	if requireKV && (!supportsContext || !contextual.AvailableContext(ctx)) {
 		return Decision{}
 	}
 
@@ -228,10 +340,12 @@ func (e *Engine) Evaluate(ctx context.Context, stage Stage, req RequestView) Dec
 	}
 
 	var (
-		// accumulated 保存「只给出改写」的脚本结果：继续执行后续脚本，若最终
-		// 没有任何脚本给出判定，就把这些改写返回给宿主。
+		// accumulated 保存「只给出改写或跳过声明」的脚本结果：继续执行后续脚本，
+		// 若最终没有任何脚本给出判定，就把这些意图返回给宿主。
 		accumulated    Decision
 		hasAccumulated bool
+		// skipPhases 汇总本批次脚本声明的跳过阶段，多个脚本取并集。
+		skipPhases []string
 	)
 
 	for _, s := range scripts {
@@ -245,24 +359,33 @@ func (e *Engine) Evaluate(ctx context.Context, stage Stage, req RequestView) Dec
 		if ctx.Err() != nil {
 			return Decision{}
 		}
-		if ctx.Err() != nil {
-			return Decision{}
-		}
 		// ContextKVBackend 的实现必须在 I/O 失败时维护自身健康状态；
 		// 这里再次读取 context 感知的可用性，避免采纳故障期间的判定。
-		if supportsContext && !contextual.AvailableContext(ctx) {
+		if requireKV && supportsContext && !contextual.AvailableContext(ctx) {
 			return Decision{}
 		}
 		if err != nil {
+			// 饱和与脚本失败分流：饱和是容量问题，按 jsplugin 的口径只在进程内
+			// 告警一次；脚本失败仍逐条记录，不能被容量告警吞掉。
+			if errors.Is(err, ErrVMSaturated) {
+				e.recordSaturation(s, stage)
+				continue
+			}
 			log.Warn("lua plugin failed, skipping",
 				slog.String("script", s.name),
 				slog.String("stage", string(stage)),
 				slog.Any("err", err))
 			continue
 		}
+		// 跳过声明与判定/改写是第三条独立通道：即使后续脚本给出判定，
+		// 先前脚本声明的跳过阶段仍然有效。
+		if len(dec.SkipPhases) > 0 {
+			skipPhases = appendSkipPhases(skipPhases, dec.SkipPhases)
+		}
 		if dec.HasAction() {
 			dec.ScriptID = s.id
 			dec.ScriptName = s.name
+			dec.SkipPhases = skipPhases
 			return dec
 		}
 		// 只改请求/响应、不做判定的脚本：继续跑后续脚本，把改写累积下来。
@@ -274,10 +397,62 @@ func (e *Engine) Evaluate(ctx context.Context, stage Stage, req RequestView) Dec
 			hasAccumulated = true
 		}
 	}
-	if hasAccumulated {
+	if hasAccumulated || len(skipPhases) > 0 {
+		accumulated.SkipPhases = skipPhases
 		return accumulated
 	}
 	return Decision{}
+}
+
+/**
+ * appendSkipPhases 把 src 中尚未出现的阶段名追加到 dst。
+ *
+ * 入参列表均已由 pluginenv.NormalizeSkipPhases 归一化，因此只需按值去重；
+ * 白名单长度上限为 6，线性比较比建 map 更省分配。
+ *
+ * @param dst 已汇总的跳过列表。
+ * @param src 新脚本声明的跳过列表。
+ * @return 并集列表，复用 dst 的底层数组。
+ */
+func appendSkipPhases(dst, src []string) []string {
+	for _, name := range src {
+		if !pluginenv.IsSkipped(dst, name) {
+			dst = append(dst, name)
+		}
+	}
+	return dst
+}
+
+/**
+ * recordSaturation 记录一次状态机额度饱和，且进程内只落一条日志。
+ *
+ * 与 jsplugin 的 recordSaturation 保持同一口径：饱和是容量问题而不是脚本
+ * 缺陷，交给逐请求的脚本失败日志只会造成日志放大，并把运维注意力引到
+ * 脚本代码上，而实际要做的是提高 config.LuaPluginPoolSize。日志带首次触发
+ * 时的脚本、阶段与池容量，足以定标；脚本名与阶段取自首次触发点，不代表
+ * 后续只有该脚本被跳过。
+ *
+ * @param script 首次触发饱和的脚本。
+ * @param stage  脚本阶段。
+ */
+func (e *Engine) recordSaturation(script *Script, stage Stage) {
+	e.saturatedOnce.Do(func() {
+		log := e.log
+		if log == nil {
+			log = slog.Default()
+		}
+		attributes := []any{
+			slog.String("stage", string(stage)),
+			slog.Int("pool_size", e.ExecutionConcurrency()),
+			slog.String("hint", "raise MY_OPENWAF_LUA_PLUGIN_POOL_SIZE (0 = unlimited); saturated requests wait one queue budget, then skip"),
+		}
+		if script != nil {
+			attributes = append(attributes,
+				slog.String("script", script.Name()),
+				slog.Uint64("script_id", uint64(script.ID())))
+		}
+		log.Warn("lua plugin skipped: execution state pool saturated", attributes...)
+	})
 }
 
 // Stats 汇总各脚本的运行统计，供 /metrics 与管理端展示。
@@ -300,9 +475,11 @@ func (e *Engine) Stats() []Stats {
 	if set == nil {
 		return nil
 	}
-	all := make([]*Script, 0, len(set.pre)+len(set.post))
+	all := make([]*Script, 0, len(set.pre)+len(set.post)+len(set.response)+len(set.review))
 	all = append(all, set.pre...)
 	all = append(all, set.post...)
+	all = append(all, set.response...)
+	all = append(all, set.review...)
 
 	out := make([]Stats, 0, len(all))
 	for _, s := range all {

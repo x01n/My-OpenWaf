@@ -63,8 +63,10 @@ func loadJSPlugins(db *gorm.DB) ([]*jsplugin.Script, map[string]string, error) {
 	}
 	for i := range rows {
 		row := &rows[i]
-		if row.Stage != store.JSStageRequest && row.Stage != store.JSStageResponse {
-			addError(row.ID, fmt.Sprintf("unsupported stage %s (want %s or %s)", row.Stage, store.JSStageRequest, store.JSStageResponse))
+		// 阶段白名单由 jsplugin.ValidStage 统一判定：request/post/response
+		// 之外，review（拦截复核）脚本同样搭载到快照供引擎的复核回调查找。
+		if !jsplugin.ValidStage(row.Stage) {
+			addError(row.ID, fmt.Sprintf("unsupported stage %s (want %s, %s, %s or review)", row.Stage, store.JSStageRequest, store.JSStagePost, store.JSStageResponse))
 			continue
 		}
 		if row.FailureMode != store.JSFailureModeOpen && row.FailureMode != store.JSFailureModeClosed {
@@ -103,13 +105,29 @@ func loadJSPlugins(db *gorm.DB) ([]*jsplugin.Script, map[string]string, error) {
 				siteID = *row.SiteID
 			}
 			var requirementErr error
-			if row.Stage == store.JSStageResponse {
+			switch row.Stage {
+			case store.JSStageResponse:
 				var respPlan jsplugin.ResponseMutationPlan
 				respPlan, requirementErr = validationEngine.ValidateResponse(context.Background(), script, jsplugin.CanonicalValidationResponse(siteID))
 				if requirementErr == nil {
 					requirementErr = jsplugin.ValidateResponseMutationPlan(respPlan)
 				}
-			} else {
+			case store.JSStagePost:
+				// post 与 request 共用请求快照与 MutationPlan 契约，但阶段名
+				// 必须按真实值传入：用 request 入口会因阶段不匹配拒绝脚本，
+				// 已启用的 post 脚本将永远进不了快照（漏放）。
+				var plan jsplugin.MutationPlan
+				plan, requirementErr = validationEngine.ValidatePost(context.Background(), script, jsplugin.CanonicalValidationRequest(siteID))
+				if requirementErr == nil {
+					requirementErr = jsplugin.ValidateMutationPlan(plan)
+				}
+			case jsplugin.StageReview:
+				var plan jsplugin.MutationPlan
+				plan, requirementErr = validationEngine.ValidateReview(context.Background(), script, jsplugin.CanonicalValidationRequest(siteID))
+				if requirementErr == nil {
+					requirementErr = jsplugin.ValidateMutationPlan(plan)
+				}
+			default:
 				var plan jsplugin.MutationPlan
 				plan, requirementErr = validationEngine.Validate(context.Background(), script, jsplugin.CanonicalValidationRequest(siteID))
 				if requirementErr == nil {

@@ -3,9 +3,13 @@ package rules
 import (
 	"context"
 	"net/url"
+	"strconv"
+	"strings"
 
 	"My-OpenWaf/internal/core/action"
 	"My-OpenWaf/internal/core/pipeline"
+	"My-OpenWaf/internal/observability"
+	"My-OpenWaf/internal/pluginenv"
 	"My-OpenWaf/internal/waf/luaplugin"
 )
 
@@ -44,13 +48,31 @@ func (p *luaPhase) Name() string {
 }
 
 /**
- * Execute 运行该阶段的全部脚本并把判定转换为管道结果。
+ * Execute 执行 Lua 策略阶段，并在最外层记录阶段级调用、命中与耗时。
+ *
+ * 只有前置阶段（lua_pre）属于管道阶段级指标：后置脚本由引擎在判定之后调用，
+ * 不在管道内执行，把它的耗时记到 lua_pre 会污染阶段画像，因此直接透传。
+ */
+func (p *luaPhase) Execute(ctx *pipeline.RequestCtx) (action.Result, bool) {
+	if p.stage != luaplugin.StagePre {
+		return p.run(ctx)
+	}
+	start, scale := observability.BeginPhase(observability.PhaseLuaPre)
+	res, stop := p.run(ctx)
+	observability.EndPhase(observability.PhaseLuaPre, start, scale, stop || res.Matched)
+	return res, stop
+}
+
+/**
+ * run 运行该阶段的全部脚本并把判定转换为管道结果。
  *
  * 脚本返回的动作经 action.Normalize 归一化并校验：不认识的动作一律忽略
  * （按未判定处理），避免脚本笔误导致意外拦截。allow 在此阶段等同放行并
  * 短路后续阶段，与 ACL 的 allow 语义一致。
+ *
+ * 计时只留在 Execute 一处，避免逐脚本打点放大开销。
  */
-func (p *luaPhase) Execute(ctx *pipeline.RequestCtx) (action.Result, bool) {
+func (p *luaPhase) run(ctx *pipeline.RequestCtx) (action.Result, bool) {
 	if p.engine == nil || !p.engine.HasScripts(p.stage) {
 		return action.Result{}, false
 	}
@@ -84,8 +106,17 @@ func (p *luaPhase) Execute(ctx *pipeline.RequestCtx) (action.Result, bool) {
 			// 这里保持 fail-safe，与 Lua「脚本出错不使站点不可用」一致。
 			ctx.SetRequestMutation(pipeline.RequestMutator{})
 		} else {
+			syncDeletedDerivedHeaders(ctx, mutation.DeleteHeaders)
 			ctx.SetRequestMutation(mutation)
 		}
+	}
+	// 脚本级 skip_phases 只对 pre 阶段有意义：post 与响应阶段执行时内置检测
+	// 早已完成，声明跳过不会改变任何结果。与请求改写一致，在管道内立即生效。
+	if p.stage == luaplugin.StagePre && len(dec.SkipPhases) > 0 {
+		merged := make([]string, 0, len(ctx.SkipPhases)+len(dec.SkipPhases))
+		merged = append(merged, ctx.SkipPhases...)
+		merged = append(merged, dec.SkipPhases...)
+		ctx.SetSkipPhases(merged)
 	}
 	if !dec.HasAction() {
 		return action.Result{}, false
@@ -132,6 +163,30 @@ func (p *luaPhase) Execute(ctx *pipeline.RequestCtx) (action.Result, bool) {
 }
 
 /**
+ * syncDeletedDerivedHeaders 清空被删除请求头对应的派生字段。
+ *
+ * ApplyRequestMutation 只在头存在时更新 UserAgent/ContentType；删除头时旧值
+ * 会残留，后续 CVE 检测、文件上传解析与脚本视图便继续按已被删除的类型处理
+ * 请求。这里只补删除语义：设置场景已由 ApplyRequestMutation 完成。
+ *
+ * @param ctx 已应用改写的管道上下文。
+ * @param deleted 脚本声明删除的头名，大小写不敏感。
+ */
+func syncDeletedDerivedHeaders(ctx *pipeline.RequestCtx, deleted []string) {
+	if ctx == nil {
+		return
+	}
+	for _, name := range deleted {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "user-agent":
+			ctx.UserAgent = ctx.Headers["user-agent"]
+		case "content-type":
+			ctx.ContentType = ctx.Headers["content-type"]
+		}
+	}
+}
+
+/**
  * BuildLuaRequestView 把管道上下文转为脚本可见的只读视图。
  *
  * 导出供 engine 包在管道之外执行后置脚本时复用——后置阶段需读到内置判定，
@@ -152,22 +207,27 @@ func BuildLuaRequestView(ctx *pipeline.RequestCtx) luaplugin.RequestView {
 		PopulateLuaQueryParams(ctx)
 	}
 	view := luaplugin.RequestView{
-		RequestID:   ctx.RequestID,
-		Method:      ctx.Method,
-		Path:        ctx.Path,
-		RawQuery:    ctx.RawQuery,
-		Host:        ctx.Host,
-		UserAgent:   ctx.UserAgent,
-		SiteID:      ctx.SiteID,
-		ContentType: ctx.ContentType,
-		Headers:     ctx.Headers,
-		QueryParams: ctx.QueryParams,
-		QueryValues: ctx.QueryValues,
-		TLSVersion:  ctx.TLS.TLSVersion,
-		TLSJA3:      ctx.TLS.JA3Hash,
-		TLSJA4:      ctx.TLS.JA4,
-		TLSSNI:      ctx.TLS.SNI,
-		Runtime:     buildLuaRuntimeView(ctx, "lua_pre", luaplugin.StagePre),
+		RequestID:     ctx.RequestID,
+		Method:        ctx.Method,
+		Path:          ctx.Path,
+		OriginalPath:  OriginalRequestPath(ctx),
+		RawQuery:      ctx.RawQuery,
+		Host:          ctx.Host,
+		UserAgent:     ctx.UserAgent,
+		SiteID:        ctx.SiteID,
+		ContentType:   ctx.ContentType,
+		Headers:       ctx.Headers,
+		RawHeaders:    BuildRawHeaders(ctx.Headers, ctx.HeaderKeys),
+		ContentLength: BuildContentLength(ctx.Headers, len(ctx.Body)),
+		BodyTruncated: len(ctx.Body) >= luaplugin.MaxRequestStageBodyBytes,
+		QueryParams:   ctx.QueryParams,
+		QueryValues:   ctx.QueryValues,
+		TLSVersion:    ctx.TLS.TLSVersion,
+		TLSJA3:        ctx.TLS.JA3Hash,
+		TLSJA4:        ctx.TLS.JA4,
+		TLSSNI:        ctx.TLS.SNI,
+		Runtime:       buildLuaRuntimeView(ctx, "lua_pre", luaplugin.StagePre),
+		Env:           WithPluginEnvStage(ctx.PluginEnv, "pre", "lua_pre"),
 	}
 	if ctx.ClientIP != nil {
 		view.ClientIP = ctx.ClientIP.String()
@@ -181,9 +241,11 @@ func BuildLuaRequestView(ctx *pipeline.RequestCtx) luaplugin.RequestView {
 /**
  * buildLuaRuntimeView 构造脚本可见的只读运行时参数视图。
  *
- * 只放「由宿主确定、脚本无法自行声明」的三项：阶段、管道阶段名与请求 ID。
- * 脚本名、站点配置等脚本自身的属性不在此列——让脚本从 ctx 自报脚本名，
- * 等于把日志溯源交给被观测方。
+ * 只放「由宿主确定、脚本无法自行声明」的四项：阶段、管道阶段名、请求 ID
+ * 与进程构建版本。脚本名、站点配置等脚本自身的属性不在此列——让脚本从
+ * ctx 自报脚本名，等于把日志溯源交给被观测方。server_version 与
+ * ctx.env.runtime.server_version 同源，旧脚本只读 ctx.runtime 时也能拿到
+ * 同一版本号，不必为排查版本差异改写两套字段。
  *
  * 返回 nil 而非空表时，脚本侧 ctx.runtime 仍是一个可索引的表（api.go 的
  * stringMapToTable 对 nil map 返回空表），访问缺失键得到 nil 而不是报错。
@@ -193,9 +255,10 @@ func buildLuaRuntimeView(ctx *pipeline.RequestCtx, phase string, stage luaplugin
 		return nil
 	}
 	return map[string]string{
-		"stage":      string(stage),
-		"phase":      phase,
-		"request_id": ctx.RequestID,
+		"stage":          string(stage),
+		"phase":          phase,
+		"request_id":     ctx.RequestID,
+		"server_version": pluginenv.ServerVersion(),
 	}
 }
 
@@ -207,6 +270,63 @@ func buildLuaRuntimeView(ctx *pipeline.RequestCtx, phase string, stage luaplugin
  */
 func BuildLuaPostRuntimeView(ctx *pipeline.RequestCtx) map[string]string {
 	return buildLuaRuntimeView(ctx, "lua_post", luaplugin.StagePost)
+}
+
+/**
+ * BuildRawHeaders 用原始大小写的头名重建请求头视图。
+ *
+ * HeaderKeys 记录的是入站原始键名，Headers 则以小写键存储值；两者按小写
+ * 对齐即可还原大小写。没有原始键名记录时回退到小写视图——宁可丢大小写，
+ * 也不让脚本看到空表。
+ *
+ * 导出供数据面复用：Lua 与 JavaScript 两个插件阶段看到的大小写视图必须
+ * 来自同一份逻辑，否则同一请求在两套脚本里会得到不同的头名。
+ *
+ * @param headers 小写键的请求头映射。
+ * @param keys 入站原始键名序列。
+ * @return 原始大小写键名的头映射。
+ */
+func BuildRawHeaders(headers map[string]string, keys []string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	if len(keys) == 0 {
+		return headers
+	}
+	raw := make(map[string]string, len(keys))
+	for _, key := range keys {
+		value, ok := headers[strings.ToLower(key)]
+		if !ok {
+			continue
+		}
+		raw[key] = value
+	}
+	if len(raw) == 0 {
+		return headers
+	}
+	return raw
+}
+
+/**
+ * BuildContentLength 读取请求体在传输层的声明长度。
+ *
+ * Content-Length 缺失（分块传输或测试直接构造的上下文）时回退为已读取
+ * 字节数：脚本拿到的 0 只应表示「确实没有请求体」。
+ *
+ * 导出供数据面复用，理由同 BuildRawHeaders：两个插件阶段不能对同一请求
+ * 给出不同的长度视图。
+ *
+ * @param headers 小写键的请求头映射。
+ * @param bodyLen 已读取的请求体字节数。
+ * @return 声明长度或回退值。
+ */
+func BuildContentLength(headers map[string]string, bodyLen int) int64 {
+	if raw, ok := headers["content-length"]; ok {
+		if value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && value >= 0 {
+			return value
+		}
+	}
+	return int64(bodyLen)
 }
 
 /**

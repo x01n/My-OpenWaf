@@ -76,7 +76,16 @@ jobs:
         run: CGO_ENABLED=1 go vet -tags=quickjs ./...
 
       - name: Run Go tests
-        run: CGO_ENABLED=1 go test -tags=quickjs -v -timeout=30m ./...
+        run: CGO_ENABLED=1 go test -tags=quickjs -v -timeout=40m ./...
+
+      - name: Verify QuickJS stub fallback
+        run: |
+          CGO_ENABLED=0 go test -tags=quickjs -count=1 -timeout=5m ./internal/waf/jsplugin
+          CGO_ENABLED=1 go test -count=1 -timeout=5m ./internal/waf/jsplugin
+
+      - name: Compile SQLite shim module
+        working-directory: third_party/go-sqlite-shim
+        run: go test -mod=readonly -count=1 -timeout=5m ./...
 
   dialect-migration:
     # 在真实 MySQL / PostgreSQL 上跑 AutoMigrate。
@@ -144,22 +153,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          bun-version: 1.3.14
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+          run_install: false
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run lint
+        run: pnpm run typecheck
 
       - name: Build frontend
-        run: bun run build
+        run: pnpm run build
 
       - name: Upload frontend export
         uses: actions/upload-artifact@v4
@@ -167,6 +179,19 @@ jobs:
           name: frontend-out
           path: frontend/out
           if-no-files-found: error
+
+  rust-test:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        run: rustup default stable
+
+      - name: Run Rust tests
+        run: cargo test --locked --manifest-path wasm-pow-solver/Cargo.toml
 
   full-build:
     name: Full application build

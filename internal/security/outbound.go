@@ -48,7 +48,10 @@ func RebuildOutboundForwardingHeaders(headers http.Header, clientIP net.IP, orig
 		headers.Set("X-Forwarded-For", clientIP.String())
 	}
 	if proto != "" {
-		headers["X-Forwarded-Proto"] = forwardedProtoHeaderValues(proto)
+		// 必须交出独立切片：包级 forwardedProto*Values 会被多个并发请求共享，
+		// 而下游净化器（proxy.sanitizeUpstreamHeaders）可能就地压缩头值切片。
+		// 共享底层数组会让两个请求同时对同一地址读写，构成数据竞争。
+		headers["X-Forwarded-Proto"] = append([]string(nil), forwardedProtoHeaderValues(proto)...)
 	}
 	if preserveOriginalHost && origHost != "" {
 		headers.Set("X-Forwarded-Host", origHost)

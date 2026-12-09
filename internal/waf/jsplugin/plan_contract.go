@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"My-OpenWaf/internal/core/action"
+	"My-OpenWaf/internal/pluginenv"
 )
 
 /**
@@ -89,11 +90,55 @@ func canonicalizeMutationPlan(raw string, isResponse bool) ([]byte, error) {
 		plan["delete_headers"] = folded
 	}
 
+	// response 子表是 post 阶段的上游响应改写，字段形状与 response 阶段计划
+	// 一致。嵌套层不会被顶层别名循环与形状检查覆盖，必须在此单独折叠别名并
+	// 校验字段名：否则 status_code/response_body/headers 这些别名会静默失效，
+	// 用户写下改写却不生效。
+	if rawResponse, ok := plan["response"]; ok && !isResponse {
+		folded, err := canonicalizeNestedResponsePlan(rawResponse)
+		if err != nil {
+			return nil, err
+		}
+		plan["response"] = folded
+	}
+
 	encoded, err := json.Marshal(plan)
 	if err != nil {
 		return nil, fmt.Errorf("jsplugin: mutation plan encoding failed: %w", err)
 	}
 	return encoded, nil
+}
+
+/**
+ * canonicalizeNestedResponsePlan 折叠 request 阶段计划里 response 子表的别名。
+ *
+ * 复用 response 阶段的别名表与形状白名单，使嵌套对象与 response 阶段计划
+ * 接受完全相同的键：status_code→status、response_body→body、headers→set_headers，
+ * 并拒绝不属于该形状的键。
+ *
+ * @param raw response 子表的原始 JSON。
+ * @return 规范化后的子表 JSON；null 原样返回。
+ */
+func canonicalizeNestedResponsePlan(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "null" {
+		return raw, nil
+	}
+	folded, err := canonicalizeMutationPlan(trimmed, true)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(folded, &fields); err != nil {
+		return nil, err
+	}
+	for name := range fields {
+		if allowedMutationPlanField(name, true) {
+			continue
+		}
+		return nil, fmt.Errorf("jsplugin: response sub-plan contains unknown field %q", name)
+	}
+	return folded, nil
 }
 
 /**
@@ -111,14 +156,15 @@ func canonicalizeMutationPlan(raw string, isResponse bool) ([]byte, error) {
 func allowedMutationPlanField(name string, isResponse bool) bool {
 	if isResponse {
 		switch name {
-		case "status", "body", "set_headers", "delete_headers":
+		case "status", "body", "set_headers", "delete_headers", "action", "message":
 			return true
 		}
 		return mutationPlanAliases(true)[name] != ""
 	}
 	switch name {
 	case "method", "path", "raw_query", "body", "set_headers", "delete_headers",
-		"action", "status_code", "response_body", "redirect_to", "message", "tags":
+		"action", "status_code", "response_body", "response_headers", "redirect_to", "message", "tags",
+		"skip_phases", "phase_order", "phase_plan", "response":
 		return true
 	default:
 		return mutationPlanAliases(false)[name] != ""
@@ -242,7 +288,7 @@ func validateMutationVerdict(plan MutationPlan) error {
 			if len(tag) > MaxMutationVerdictTagBytes {
 				return fmt.Errorf("jsplugin: verdict tag exceeds %d bytes", MaxMutationVerdictTagBytes)
 			}
-			if !isValidJSHeaderValue(tag) {
+			if !pluginenv.IsValidHeaderValue(tag) {
 				return errors.New("jsplugin: invalid verdict tag")
 			}
 		}
@@ -274,4 +320,62 @@ func validateJSRedirectTarget(raw string) error {
 		return errors.New("jsplugin: invalid redirect target")
 	}
 	return nil
+}
+
+/**
+ * mergePhaseOrderDirective 把 phase_order 折叠为 skip_phases 中的 order 指令。
+ *
+ * 数据面只读取 plan.SkipPhases，并把它交给 RequestCtx.SetSkipPhases；阶段
+ * 顺序因此必须走同一条通道。折叠发生在执行器返回前，宿主与校验函数无需
+ * 认识两个字段的关系。指令追加在末尾，NormalizeSkipPhases 取最后一条，
+ * 同一计划里 skip_phases 自带的指令会被显式的 phase_order 覆盖。
+ *
+ * @param plan 执行器产出的请求变更计划。
+ * @return 折叠后的计划；顺序不足两个阶段时原样返回。
+ */
+func mergePhaseOrderDirective(plan MutationPlan) MutationPlan {
+	order := pluginenv.NormalizePhaseOrder(plan.PhaseOrder)
+	if len(order) < 2 {
+		return plan
+	}
+	merged := make([]string, 0, len(plan.SkipPhases)+1)
+	merged = append(merged, plan.SkipPhases...)
+	merged = append(merged, pluginenv.FormatPhaseOrder(order))
+	plan.SkipPhases = merged
+	return plan
+}
+
+/**
+ * mergePhasePlanDirective 把 phase_plan 折叠为 skip_phases 中的粘性指令。
+ *
+ * phase_plan 与 phase_order 同走 skip_phases 通道，差别在持久语义：编码为
+ * order! 指令后，引擎除本次请求立即生效外，还会把它写入按站点/策略持久
+ * 化的顺序计划，后续请求默认继承。nil 表示脚本未声明该字段（无动作）；
+ * 空切片是「清除已持久计划」的显式信号，编码为 order! 空指令；有内容但
+ * 全部非法时忽略，避免脚本笔误把已有计划误清空。
+ *
+ * @param plan 执行器产出的请求变更计划。
+ * @return 折叠后的计划。
+ */
+func mergePhasePlanDirective(plan MutationPlan) MutationPlan {
+	if plan.PhasePlan == nil {
+		return plan
+	}
+	var directive string
+	if len(plan.PhasePlan) == 0 {
+		// 空切片是「清除已持久计划」的显式信号。
+		directive = pluginenv.FormatStickyPhaseOrder(nil)
+	} else {
+		normalized := pluginenv.NormalizePhaseOrder(plan.PhasePlan)
+		if len(normalized) == 0 {
+			// 内容全部非法：忽略，避免脚本笔误把已有计划误清空。
+			return plan
+		}
+		directive = pluginenv.FormatStickyPhaseOrder(normalized)
+	}
+	merged := make([]string, 0, len(plan.SkipPhases)+1)
+	merged = append(merged, plan.SkipPhases...)
+	merged = append(merged, directive)
+	plan.SkipPhases = merged
+	return plan
 }

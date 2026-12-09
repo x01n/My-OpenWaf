@@ -605,9 +605,81 @@ func mergeRuleMeta(dst map[string]ruleMeta, srcs ...map[string]ruleMeta) {
 // owasp:proto:011 仅在 firstOWASPHitWithThresholds（owasp.go）发射、
 // owasp:crlf:005（firstOWASPHitWithThresholds 的路径 CR/LF 分支，owasp.go）、
 // owasp:proto:011（firstOWASPHitWithThresholds 的 absolute-form 分支，owasp.go）、
-// owasp:endpoint:001-210（CheckSensitiveEndpointPath，endpoints.go）。
+// owasp:endpoint:001-288（CheckSensitiveEndpointPath，endpoints.go）。
 // owasp:deser:012 虽在 firstOWASPHitWithThresholds（owasp.go）有硬编码发射点，
 // 但它同时是 deserialPatterns 切片成员（detectors_encoding.go），必须在此登记。
+// builtinDefaultObserveRules 登记「默认动作必须是 observe」的规则。
+//
+// 规则目录（OWASPRuleCatalog）的 DefaultAction 由本表覆盖，默认值为
+// intercept。只有「命中即探测、但正常运维也会使用同一入口」的端点规则
+// 才能登记在此：默认拦截会把合法管理流量一并 403，默认观察则保留可见性
+// 并交出拦截决策权。
+//
+// iter26a 收敛：415/416/417、419/420/421、438-441、444-446、448、505/510 经
+// blazehttp 白侧复核解除登记，动作回到 intercept；418（白侧
+// /data/login/dologin.php 正常提交）与 288（白侧 /wp-json/wp/v2/users 正常
+// 访问）经全请求行口径复核恢复登记，连同 237/434/581 与
+// 422/435/436/437/442/443/447 维持观察。
+var builtinDefaultObserveRules = map[string]string{
+	// Cisco ASA 门户图标是真实门户页面的静态资源，白侧存在正常请求。
+	"owasp:endpoint:263": "Cisco ASA 门户快捷方式图标是正常门户资源，默认仅观察",
+	"owasp:endpoint:264": "Cisco ASA 门户 logo 是正常门户资源，默认仅观察",
+	// RFC 9116 安全联系文件是站点公开信息，命中不等于攻击。
+	"owasp:endpoint:266": ".well-known/security.txt 是公开的安全联系文件，默认仅观察",
+	// Kibana 控制台入口与正常运维访问无法区分。
+	"owasp:endpoint:267": "Kibana 控制台是合法运维入口，入口探测默认仅观察",
+	// 站点地图与 robots.txt 是搜索引擎抓取入口，高防护档也保持观察。
+	"owasp:endpoint:271": "站点地图是搜索引擎正常抓取入口，动作恒为观察",
+	"owasp:endpoint:272": "robots.txt 是搜索引擎正常抓取入口，动作恒为观察",
+	// analysis5 落地：422/435/436/437/442/443/447 保留观察（白侧存在同形
+	// 正常请求）；418 因白侧存在 /data/login/dologin.php 正常提交、288 因
+	// 白侧存在 /wp-json/wp/v2/users 正常访问，与 237/434 一并维持登记。
+	// 237/434 是泛化公开入口：/nacos/ 运维页与 /api/login 正常登录同形
+	// （守门测试锁定白侧反例），必须维持观察，不得随解除批次升级。
+	"owasp:endpoint:237": "Nacos 控制台根路径是合法运维入口，/nacos/ 白侧存在运维页访问，默认仅观察",
+	"owasp:endpoint:434": "API 登录端点是泛化公开入口，/api/login 正常登录同形，默认仅观察",
+	"owasp:endpoint:418": "设备数据登录接口白侧存在正常提交（/data/login/dologin.php），默认仅观察",
+	"owasp:endpoint:288": "WP REST 用户列表是公开 API，白侧存在 /wp-json/wp/v2/users 正常访问，默认仅观察",
+	"owasp:endpoint:422": "Nacos 状态查询是 SDK 正常运维调用，默认仅观察",
+	"owasp:endpoint:435": "WordPress 登录页为公开入口，登录语义默认仅观察",
+	"owasp:endpoint:436": "OAuth 令牌端点为标准认证流程，令牌语义默认仅观察",
+	"owasp:endpoint:437": "RDWeb 门户为合法远程桌面入口，登录语义默认仅观察",
+	"owasp:endpoint:442": "用户注册为公开业务入口，注册语义默认仅观察",
+	"owasp:endpoint:443": "XML-RPC 认证枚举与正常客户端调用同形，默认仅观察",
+	"owasp:endpoint:447": "WordPress 公开 REST 课程内容，正常业务调用，默认仅观察",
+	// analysis7 落地（500-588）：观察候选。两类原因：一是有白侧反例
+	// （575/582/583/584/585/586，形态在真实站点上存在），二是动作语义
+	// 为正常业务流（517/521/523/530/531/536/551/552/568，登录提交、
+	// 密码重置、管理台访问与真实用户请求难区分）。硬拦都会产生误报，命中
+	// 只保留可见性，交由频控/UA 画像类策略决策。505/510 经 iter26a
+	// 全量复核解除登记；581 因白侧真实插件 readme 反例（elementor-pro、
+	// akismet 等，白名单无法穷举真实插件目录）维持观察。
+	"owasp:endpoint:517": "密码重置请求是正常业务动作，默认仅观察",
+	"owasp:endpoint:521": "WordPress admin-post 是正常后台表单入口，默认仅观察",
+	"owasp:endpoint:523": "密码重置校验页是公开找回入口，重置语义默认仅观察",
+	"owasp:endpoint:530": "控制器登录提交为认证入口，登录语义默认仅观察",
+	"owasp:endpoint:531": "改密页面是正常业务入口，默认仅观察",
+	"owasp:endpoint:536": "登录处理脚本为认证入口，登录语义默认仅观察",
+	"owasp:endpoint:551": "OpenAM 密码重置页是公开找回入口，默认仅观察",
+	"owasp:endpoint:552": "OAS 认证接口为标准登录流程，默认仅观察",
+	"owasp:endpoint:568": "密码重置令牌页是公开找回入口，默认仅观察",
+	"owasp:endpoint:575": "错误日志末段形态白侧存在反例（/anchor/errors.log），默认仅观察",
+	"owasp:endpoint:582": "Pulse Secure 登录表单提交白侧存在 6 条正常提交，默认仅观察",
+	"owasp:endpoint:583": "Pulse Secure 登录 CGI 提交白侧存在 3 条正常提交，默认仅观察",
+	"owasp:endpoint:584": "Pulse Secure 欢迎页白侧存在 33 条正常访问，默认仅观察",
+	"owasp:endpoint:585": "根 favicon 是站点公开文件（白侧 76 条），默认仅观察",
+	"owasp:endpoint:586": "tar 备份包直读白侧存在固件下载反例（2 条），默认仅观察",
+	"owasp:endpoint:581": "WP 插件 readme 是公开文件，真实插件目录无法穷举（白名单只覆盖语料 6 个），默认仅观察",
+}
+
+// builtinDefaultAction 返回规则目录的默认动作。
+func builtinDefaultAction(ruleID string) string {
+	if _, ok := builtinDefaultObserveRules[ruleID]; ok {
+		return "observe"
+	}
+	return "intercept"
+}
+
 var builtinRuleMeta = func() map[string]ruleMeta {
 	m := make(map[string]ruleMeta, 340)
 	mergeRuleMeta(m,
@@ -691,6 +763,14 @@ var sqliRuleMeta = map[string]ruleMeta{
 	"owasp:sqli:058": {"SQL boolean 盲注的构造函数比较形态", "and/or 后接数字字面量与 like concat()/benchmark() 等字符串构造函数比较"},
 	"owasp:sqli:059": {"SQL REGEXP 子查询盲注", "MySQL rlike 关键字后直接接 select 子查询"},
 	"owasp:sqli:060": {"SQL 关键字内插绕过", "在 union/select/and 关键字中间插入尖括号拆字（如 un<>ion、a<>nd）"},
+	"owasp:sqli:061": {"SQL SELECT 算术表达式", "select 后直接跟数字算术表达式（如 select 547653*865674 as id），常见于报表类注入点"},
+	"owasp:sqli:062": {"SQL SELECT 敏感函数调用", "select 后直接调用 md5/concat/version 等函数，正常搜索词不会出现该形态"},
+	"owasp:sqli:063": {"SQL MySQL 报错注入函数", "GTID_SUBSET/GTID_SUBTRACT 报错注入模板专属函数，正常业务查询不会调用"},
+	"owasp:sqli:064": {"SQL MySQL JSON_KEYS 报错注入", "JSON_KEYS 函数在报错注入模板中的调用"},
+	"owasp:sqli:065": {"SQL 布尔盲注 - where 数值恒等式", "where 子句后紧跟数字=数字比较，sqlmap/WordPress 扫描器的随机变量布尔盲注特征"},
+	"owasp:sqli:066": {"SQL 布尔盲注 - 关键字常量", "引号或括号闭合后接 and/or true|false，sqli:002 只认数字、010/011 只认等值比较，均覆盖不到该形态"},
+	"owasp:sqli:067": {"SQL 布尔盲注 - 反引号等值比较", "反引号包裹列名的 or `x`=`y` 等值比较，绕过只认引号/数字的布尔等值规则"},
+	"owasp:sqli:068": {"SQL 堆叠查询 - select 函数调用", "分号后直接跟 select( 函数调用（如 id;select(md5(1))），sqli:004 的尾部空白断言覆盖不到左括号形态"},
 }
 
 var xssRuleMeta = map[string]ruleMeta{
@@ -798,6 +878,7 @@ var webshellRuleMeta = map[string]ruleMeta{
 	"owasp:webshell:026": {"WebShell - 远程文件包含", "include/require 引用 http(s) 远程 URL，实现远程文件包含"},
 	"owasp:webshell:027": {"WebShell - Python 反射导入执行", "__import__ 导入 os/subprocess 等危险模块，常见于 Jinja2/SSTI 载荷"},
 	"owasp:webshell:028": {"WebShell - shell_exec 裸词", "参数名或参数值直接出现 shell_exec，等待被拼接执行的命令执行函数"},
+	"owasp:webshell:029": {"WebShell - AntSword 连接标识", "0x[]=androxgh0st 是蚁剑默认连接标识，正常业务参数不会出现该串"},
 }
 
 var revshellRuleMeta = map[string]ruleMeta{
@@ -859,6 +940,17 @@ var cmdInjectRuleMeta = map[string]ruleMeta{
 	"owasp:cmd:039": {"命令注入 - 解释器执行绝对路径", "bash /tmp/x、sh /tmp/jaws 直接以系统解释器执行绝对路径脚本"},
 	"owasp:cmd:040": {"命令注入 - 哈希/编码回显管道", "echo -n 999|md5sum 等管道输出哈希或 base64，用于无回显 RCE 结果验证"},
 	"owasp:cmd:041": {"命令注入 - SCM 客户端写文件", "SCM=Subversion 的 client 参数以 echo 内容 // > ../../ 形式重定向写入 webshell"},
+	"owasp:cmd:042": {"命令注入 - 可执行文件参数指向 shell", "exePath/executable 等参数直接指向 /bin/bash、cmd.exe 等系统 shell（TeamCity CVE-2024-27198 类）"},
+	"owasp:cmd:043": {"命令注入 - 引号包裹分号命令链", "参数值为 ';ifconfig;' 等引号包裹的分号命令链（Netgear account_mgr.cgi 类）"},
+	"owasp:cmd:044": {"命令注入 - 执行参数即命令词", "command/mdc 参数值直接是 cd、id、wget 等单个 shell 命令词（CGI 直接交给 popen）"},
+	"owasp:cmd:045": {"命令注入 - 可执行文件路径参数", "exePath 参数直接指定要执行的程序（Nexus CVE-2019-7238）"},
+	"owasp:cmd:046": {"命令注入 - echo base64 落盘", "参数值为 echo 加长 base64 串，是 webshell 落盘写入的固定构造"},
+	"owasp:cmd:047": {"命令注入 - Node 原型污染 RCE", "process.mainModule.require( 链是 Node.js 沙箱逃逸后拉起子进程的固定构造"},
+	"owasp:cmd:048": {"命令注入 - chmod 加执行位落盘", "chmod +x /tmp/x 给 /tmp 下文件加执行位，是「先落盘、再执行」链的固定一环"},
+	"owasp:cmd:049": {"命令注入 - wget 静默下载到 /tmp", "wget -qO /tmp/x 以静默模式把远程内容下载到 /tmp，准备后续执行"},
+	"owasp:cmd:051": {"命令注入 - 参数值 sleep 延时", "sysCmd/cmd 参数值直接是 sleep N，是时间型命令注入的探测步骤"},
+	"owasp:cmd:052": {"命令注入 - busybox 子命令执行", "busybox wget/ftpget/tftp/sh 等子命令用单二进制提供下载与执行能力，绕开独立可执行文件检测"},
+	"owasp:cmd:053": {"命令注入 - 命令输出重定向上级目录", "ls>../xxx 等把探测命令输出写到当前目录之外，是 CGI 命令注入的固定外带写法"},
 }
 
 var ssrfRuleMeta = map[string]ruleMeta{
@@ -887,6 +979,7 @@ var ssrfRuleMeta = map[string]ruleMeta{
 	"owasp:ssrf:022": {"SSRF - URL 内 IPv6 映射", "URL 中以 [::ffff:1.2.3.4] 形式承载映射后的 IPv4 地址"},
 	"owasp:ssrf:023": {"SSRF - 九位十进制 IP", "URL 中以 9-10 位十进制整数编码 IP 如 2130706433"},
 	"owasp:ssrf:024": {"SSRF - 裸括号 IPv6 回环", "无 scheme 前缀的 [::1] 括号 IPv6 回环地址（JSON 字段值、路径参数等上下文）"},
+	"owasp:ssrf:025": {"SSRF - 交互式带外回连域名", "interact.sh/oast.*/burpcollaborator.net/dnslog.cn/ceye.io 只承载带外数据外带与回连确认，正常业务不会访问"},
 }
 
 var xxeRuleMeta = map[string]ruleMeta{
@@ -970,6 +1063,11 @@ var sstiRuleMeta = map[string]ruleMeta{
 	"owasp:ssti:019": {"SSTI - 美元花括号函数调用", "${ 变量( 动态函数调用形式执行模板上下文中的函数"},
 	"owasp:ssti:020": {"SSTI - 美元花括号紧凑调用", "${fn( 无空白紧凑函数调用形式绕过模板插值过滤"},
 	"owasp:ssti:021": {"SSTI - 嵌套参数展开混淆", "${${ 两层以上参数展开混淆模板插值（展开后常指向远程 JNDI 回调地址）"},
+	"owasp:ssti:022": {"SSTI - Solr Velocity 模板指令", "#set($var= 是 Velocity 变量赋值指令，Solr CVE-2019-17558 的利用特征"},
+	"owasp:ssti:023": {"SSTI - XWiki 服务端脚本宏", "请求参数中以 {{groovy}}/{{velocity}}/{{python}}/{{ruby}} 注入 XWiki 渲染宏"},
+	"owasp:ssti:024": {"SSTI - PbootCMS 单冒号标签", "{pboot:if(/php(/sql( 是 PbootCMS 模板标签，ssti:015 的两段冒号形态覆盖不到"},
+	"owasp:ssti:025": {"SSTI - vBulletin 模板条件注入", "<vb:if condition= 与 replaceAdTemplate 路由是 vBulletin 模板注入与广告模板持久化 RCE 的固定构造"},
+	"owasp:ssti:026": {"SSTI - 长数字算术表达式", "${ 五位以上数字 + 运算符/空格 + 数字 } 模板算术探测，覆盖归一化后空格分隔与长数字形态"},
 }
 
 var jndiRuleMeta = map[string]ruleMeta{
@@ -1012,6 +1110,7 @@ var elRuleMeta = map[string]ruleMeta{
 	"owasp:el:013": {"表达式注入 - forName 类加载", "getClass().forName() 或 Class.forName() 动态加载类"},
 	"owasp:el:014": {"表达式注入 - YAML 反序列化载荷", "!!python、!!javax 等 YAML 标签头，PyYAML/SnakeYAML 反序列化 RCE 前奏"},
 	"owasp:el:015": {"表达式注入 - Spring4Shell 数据绑定链", "class.module.classLoader.resources 属性链，Spring4Shell（CVE-2022-22965）写入 Tomcat AccessLogValve 的前置形态"},
+	"owasp:el:016": {"表达式注入 - OGNL memberAccess 提权", "#_memberAccess=@ognl.OgnlContext@DEFAULT_MEMBER_ACCESS 打开静态方法调用，是 Struts2 S2-045/S2-016 的固定前置"},
 }
 
 var deserRuleMeta = map[string]ruleMeta{
@@ -1035,6 +1134,7 @@ var deserRuleMeta = map[string]ruleMeta{
 	"owasp:deser:017": {"反序列化 - HashMap 序列化上下文", "java.util.HashMap 与序列化、readObject 等标记同时出现"},
 	"owasp:deser:018": {"反序列化 - Guzzle FnStream gadget", "GuzzleHttp\\Psr7\\FnStream 类名出现在载荷中（Craft CMS CVE-2023-41892 一族）"},
 	"owasp:deser:019": {"反序列化 - ThinkPHP 构造器方法", "表单值恰为 __construct，配合 _method 触发过滤器注入"},
+	"owasp:deser:020": {"反序列化 - .NET ObjectDataProvider 链", "JSON 的 __type 指向 ObjectDataProvider/PresentationFramework/System.Windows 命名空间，配合 ObjectInstance 调用任意方法"},
 }
 
 var graphqlRuleMeta = map[string]ruleMeta{
@@ -1070,7 +1170,18 @@ var pathTravRuleMeta = map[string]ruleMeta{
 	"owasp:path_traversal:017": {"路径穿越 - 躯干点段序列", "以斜杠分隔的整段仅由三个以上点号构成（.../），对齐白名单侧尾随点丢弃等价检测"},
 	"owasp:path_traversal:018": {"路径穿越 - 点空白斜杠序列", ".. 与斜杠间夹空白（.. /、..\\space）的穿越序列变异"},
 	"owasp:path_traversal:019": {"路径穿越 - UNC 管理共享", "\\\\host\\c$、\\\\host\\admin$ 等 Windows UNC 管理共享路径访问"},
-	"owasp:path_traversal:020": {"路径穿越 - 点段前缀 Java 配置", "././/WEB-INF 等点段前缀绕过后访问 Java Web 配置"},
+	"owasp:path_traversal:020": {"路径穿越 - 点段前缀访问敏感路径", "././/WEB-INF、/./etc/passwd 等点段前缀绕过后访问 Java 配置或系统文件"},
+	"owasp:path_traversal:021": {"路径穿越 - Qlik Sense 管理 API", "经 resources 静态目录的上级目录跳转到 QRS ReloadTask 管理 API"},
+	"owasp:path_traversal:022": {"路径穿越 - 报表服务文件参数", "Seeyon ReportServer 的 file_path/filePath 参数携带上级目录序列"},
+	"owasp:path_traversal:023": {"路径穿越 - FortiGate fgt_lang 配置读取", "lang 参数以上级目录形式指向 data/config 下的设备配置文件"},
+	"owasp:path_traversal:024": {"敏感文件访问 - .env 配置（根目录）", "根目录直接访问 .env 及其备份/生产后缀（.bak/.old/.production 等），获取数据库与密钥配置"},
+	"owasp:path_traversal:025": {"敏感文件访问 - Git 元数据", "直接访问 .git/config、.git/HEAD、.git/index 获取源码仓库信息"},
+	"owasp:path_traversal:026": {"敏感文件访问 - SSH 密钥", "直接访问 .ssh/id_rsa、authorized_keys 等私钥与授权文件"},
+	"owasp:path_traversal:027": {"敏感文件访问 - 站点备份归档", "直接下载 backup/www/db/dump 等备份归档（.zip/.tar.gz/.sql）"},
+	"owasp:path_traversal:028": {"路径穿越 - 纯点段参数值", "参数值整体由两段以上上级目录组成（DedeCMS code=../../），不指向合法文件"},
+	"owasp:path_traversal:029": {"路径穿越 - Ivanti 门户脚本目录", "经 /vpn/../vpns/portal/scripts/ 访问或写入门户 CGI 脚本"},
+	"owasp:path_traversal:030": {"敏感文件访问 - Subversion 元数据", "直接访问 .svn/entries、.svn/wc.db 获取仓库路径与提交者信息"},
+	"owasp:path_traversal:031": {"敏感文件访问 - .env 配置（一级目录）", "一级目录下直接访问 .env 及其备份后缀（/config/.env、/api/.env.bak）"},
 }
 
 // BuiltinRuleDefinitions 返回检测器实际发出的每个稳定 RuleID 的完整元信息清单。
@@ -1082,7 +1193,7 @@ func BuiltinRuleDefinitions() []owasp.OWASPRuleCatalog {
 		definitions[rule.ID] = owasp.OWASPRuleCatalog{
 			RuleID: rule.ID, Category: rule.Category, Name: rule.Name, Description: rule.Description,
 			Pattern: info.Pattern, Score: info.Score,
-			DefaultEnabled: rule.Enabled, DefaultAction: "intercept", BuiltinVersion: "1", Active: true,
+			DefaultEnabled: rule.Enabled, DefaultAction: builtinDefaultAction(rule.ID), BuiltinVersion: "1", Active: true,
 		}
 	}
 	add := func(ruleID, category, name, description string) {
@@ -1091,7 +1202,7 @@ func BuiltinRuleDefinitions() []owasp.OWASPRuleCatalog {
 		}
 		definitions[ruleID] = owasp.OWASPRuleCatalog{
 			RuleID: ruleID, Category: category, Name: name, Description: description,
-			DefaultEnabled: true, DefaultAction: "intercept", BuiltinVersion: "1", Active: true,
+			DefaultEnabled: true, DefaultAction: builtinDefaultAction(ruleID), BuiltinVersion: "1", Active: true,
 		}
 	}
 	add("owasp:upload:001", string(CatFileUpload), "上传文件名空字节", "检测文件名或路径中的空字节截断；风险分值 6")
@@ -1101,6 +1212,7 @@ func BuiltinRuleDefinitions() []owasp.OWASPRuleCatalog {
 	add("owasp:upload:005", string(CatFileUpload), "图片 Content-Type 不匹配", "检测图片扩展名与声明 Content-Type 不一致；风险分值 3")
 	add("owasp:upload:006", string(CatFileUpload), "上传文件名路径穿越", "检测上传文件名中的 ../ 或反斜杠路径穿越；风险分值 6")
 	add("owasp:upload:007", string(CatFileUpload), "可执行文件伪装图片", "检测可执行扩展名配合 image/* Content-Type 的绕过；风险分值 5")
+	add("owasp:upload:008", string(CatFileUpload), "压缩包内文件名穿越", "检测上传 zip 归档内的本地文件头文件名含连续上级目录（zip slip）；风险分值 6")
 
 	// owasp:client:001 是硬编码发射点（user_agent.go 的 CheckMaliciousUserAgent），
 	// 不属于任何 *Patterns 切片，因此在此登记。
@@ -1138,21 +1250,161 @@ func BuiltinRuleDefinitions() []owasp.OWASPRuleCatalog {
 		{"owasp:path:016", string(CatCmdInject), "Nexus Repository API", "检测 Nexus Repository Manager 高风险仓库 API 路径；风险分值 5"},
 		{"owasp:path:017", string(CatCmdInject), "ExtDirect RCE 端点", "检测 /service/extdirect 远程代码执行端点；风险分值 5"},
 		{"owasp:path:018", string(CatPathTrav), "穿越指向应用配置文件", "检测穿越序列后紧跟应用配置文件（web.config、LocalConfiguration.php 等），或使用多重编码分隔符（%252f、%25252f）的穿越形态；风险分值 5"},
+		{"owasp:path:019", string(CatCmdInject), "OFBiz ProgramExport 点段绕过", "检测经 forgotPassword 前缀与 ./、../ 点段绕过访问的 OFBiz ProgramExport Groovy 执行端点；风险分值 6"},
+		{"owasp:path:020", string(CatCmdInject), "Nexus 匿名方法调用端点", "检测 /api/v1/method.callAnon/<action> 匿名方法调用，攻击者用它触发 sendForgotPasswordEmail 等敏感动作；风险分值 6"},
 	}
 	for _, rule := range pathRules {
 		add(rule.id, rule.category, rule.name, rule.description)
 	}
+	// iter27ActionSemantics 记录第 27 轮 E 方向新增端点规则的默认动作说明。
+	//
+	// 这些规则来自 iter30 基线 status=200 漏报样本的零覆盖簇，且全部通过
+	// 白侧 76680 个 .white.gz 的全请求行复核（命中数 0），因此默认动作一律
+	// 为 intercept（命中即拦截），不登记 builtinDefaultObserveRules。
+	// 动作语义写进规则目录描述，避免「默认动作」只存在于动作字段而在管理端
+	// 不可解释；既有规则的描述不受影响。
+	var iter27ActionSemantics = map[string]string{
+		"owasp:endpoint:590": "默认动作拦截（Tomcat 文本部署列表探测，白侧 0 命中）",
+		"owasp:endpoint:591": "默认动作拦截（ONVIF 快照 HEAD 弱凭据探测，白侧 0 命中）",
+		"owasp:endpoint:592": "默认动作拦截（设备安装向导表单提交，白侧 0 命中）",
+		"owasp:endpoint:593": "默认动作拦截（Jira 渲染器用户枚举，白侧 0 命中）",
+		"owasp:endpoint:594": "默认动作拦截（Stalker Portal 握手表单，白侧 0 命中）",
+		"owasp:endpoint:595": "默认动作拦截（GitHub Actions 工作流文件探测，白侧 0 命中）",
+		"owasp:endpoint:600": "默认动作拦截（Webmin 命令注入，白侧 0 命中）",
+		"owasp:endpoint:601": "默认动作拦截（华为 HG532 命令注入，白侧 0 命中）",
+		"owasp:endpoint:602": "默认动作拦截（TOTOLINK 命令注入，白侧 0 命中）",
+		"owasp:endpoint:603": "默认动作拦截（致远 BeanShell 代码执行，白侧 0 命中）",
+		"owasp:endpoint:604": "默认动作拦截（Smartbi 代码执行，白侧 0 命中）",
+		"owasp:endpoint:605": "默认动作拦截（泛微 logreport 文件写入，白侧 0 命中）",
+		"owasp:endpoint:606": "默认动作拦截（Duplicator 备份安装器探测，白侧 0 命中）",
+		"owasp:endpoint:607": "默认动作拦截（文件管理器权限改写，白侧 0 命中）",
+		"owasp:endpoint:608": "默认动作拦截（JBoss invoker GET 变体，白侧 0 命中）",
+		"owasp:endpoint:609": "默认动作拦截（F5 tmui 序列化载荷，白侧 0 命中）",
+		"owasp:endpoint:610": "默认动作拦截（大华 emap SOAP 文件写入，白侧 0 命中）",
+		"owasp:endpoint:612": "默认动作拦截（wollarob 后门路径，白侧 0 命中）",
+	}
+
 	// 敏感端点规则是硬编码发射点（endpoints.go 的 CheckSensitiveEndpointPath），
 	// 不属于任何 *Patterns 切片，因此与 owasp:path:001-018 同一模式在此登记：
 	// 名称与说明取自规则表本身，避免第二份可漂移的映射。
 	for i := range sensitiveEndpointRules {
 		rule := &sensitiveEndpointRules[i]
-		add(rule.id, string(rule.category), rule.desc, rule.desc+"；风险分值 "+strconv.Itoa(rule.score))
+		description := rule.desc + "；风险分值 " + strconv.Itoa(rule.score)
+		if note, ok := iter27ActionSemantics[rule.id]; ok {
+			description = rule.desc + "；" + note + "；风险分值 " + strconv.Itoa(rule.score)
+		}
+		add(rule.id, string(rule.category), rule.desc, description)
 	}
 	// owasp:endpoint:209 是末段后缀判定（endpoints.go 的 matchBackupSensitiveFile）
 	// 的硬编码发射点：判据不是段序列，无法放进 sensitiveEndpointRules 表。
 	add("owasp:endpoint:209", string(CatPathTrav), sensitiveBackupFileDesc,
 		sensitiveBackupFileDesc+"（.sql/.sqlite/.db/.bak/.tar/.tgz/.7z/.rar/.zip，仅 GET/HEAD）；风险分值 6")
+	// 224/225/226 与 209 同为零件：末段字面量判定，无法放进
+	// sensitiveEndpointRules 的段序列表。
+	add("owasp:endpoint:224", string(CatPathTrav), sensitiveHtpasswdFileDesc,
+		sensitiveHtpasswdFileDesc+"（根目录或一级目录的 .htpasswd）；风险分值 6")
+	add("owasp:endpoint:225", string(CatPathTrav), sensitiveWPConfigFileDesc,
+		sensitiveWPConfigFileDesc+"（wp-config.php/.inc 及 -backup/-bak/-old/_backup/_bak/_old/~ 与 backup.wp-config.php）；风险分值 6")
+	add("owasp:endpoint:226", string(CatPathTrav), sensitiveWebConfigFileDesc,
+		sensitiveWebConfigFileDesc+"（精确末段 web.config，不含 .i18n.ashx 等后缀形态）；风险分值 6")
+	// 269/270/272/273/274/288 是 matchResidualEndpointProbe 的硬编码发射点：
+	// 判据依赖段内 IP 形态、头缺失、query 参数边界与尾斜杠，无法放进
+	// sensitiveEndpointRules 的段序列表。
+	add("owasp:endpoint:269", string(CatCmdInject), residualRTPProbeDesc,
+		"检测 GET /rtp/<ipv4>[:port] 且无 query、无 traceparent/baggage 的组播中转路径探测；默认拦截，可覆盖为观察；风险分值 6")
+	add("owasp:endpoint:270", string(CatCmdInject), residualUDPProbeDesc,
+		"检测 GET /udp/<ipv4>[:port] 且 IP 落在 239./225.1.8. 组播段的路径探测；默认拦截，可覆盖为观察；风险分值 6")
+	add("owasp:endpoint:272", string(CatPathTrav), residualRobotsProbeDesc,
+		"检测 GET /robots.txt 且无 cookie/referer 的扫描探测；动作恒为观察；风险分值 4")
+	add("owasp:endpoint:273", string(CatCmdInject), residualEchoProbeDesc,
+		"检测 GET / 且 query 含 echo+ 参数的 GoAhead 命令注入探测；风险分值 6")
+	add("owasp:endpoint:274", string(CatCmdInject), residualXiaotianProbeDesc,
+		"检测 GET / 且携带 xiaotian 请求头的命令执行探测；风险分值 6")
+	add("owasp:endpoint:288", string(CatPathTrav), residualWPUsersProbeDesc,
+		"检测 GET /wp-json/wp/v2/users/ 的 WordPress REST 用户列表枚举；风险分值 5")
+	// 611 是 matchResidualEndpointProbe 的硬编码发射点：判据是路径含 PoC
+	// 文件名指纹，与段序列无关。
+	add("owasp:endpoint:611", string(CatPathTrav), residualQlikPoCDesc,
+		"检测 GET 且路径含 cve-2023-41265 的 Qlik Sense 路径穿越 PoC 文件探测；默认动作拦截（白侧 0 命中），可覆盖为观察；风险分值 8")
+	// 613 是 matchIPLookupBackupProbe 的硬编码发射点：判据是末段内的横线
+	// 点分 IP 或云厂商 PTR 域名片段，与段序列表无关。
+	add("owasp:endpoint:613", string(CatPathTrav), ipLookupBackupDesc,
+		"检测 GET/HEAD 且末段含四段横线点分 IP 或 linodeusercontent 的 IP 反查域名备份爆破探测；默认动作拦截（全量语料黑 470 / 白 0），可覆盖为观察；风险分值 6")
+	// 614/615/616/617 是 matchKnownCVEExploitProbe 的硬编码发射点：判据由
+	// 端点 + query 参数组合 + 方法构成，段序列表无法表达。
+	add("owasp:endpoint:614", string(CatCmdInject), cveCactiPolldataDesc,
+		"检测 GET/HEAD remote_agent.php 且 query 同时含 action=polldata、poller_id、host_id 的 Cacti 未授权命令执行探测（CVE-2022-46169）；默认动作拦截（全量语料黑 6 / 白 0）；风险分值 8")
+	add("owasp:endpoint:615", string(CatCmdInject), cveZTEExportLogDesc,
+		"检测 GET/HEAD 首段 export_log 且 query 含 /etc/passwd 的中兴设备路径注入探测；默认动作拦截（全量语料黑 8 / 白 0）；风险分值 8")
+	add("owasp:endpoint:616", string(CatPathTrav), cveEOfficeAuthMobiDesc,
+		"检测 GET/HEAD auth_mobi.php 且 query 含 isAvatar=1 与 uid= 的泛微 e-office 未授权会话获取探测；默认动作拦截（全量语料黑 2 / 白 0）；风险分值 6")
+	add("owasp:endpoint:617", string(CatCmdInject), cveXXLJobRunDesc,
+		"检测 POST 末段 run 的 XXL-Job 执行器未授权任务提交；默认动作拦截（全量语料黑 25 / 白 0），可覆盖为观察；风险分值 8")
+	add("owasp:endpoint:618", string(CatPathTrav), sensitivePHPInfoBackupDesc,
+		"检测末段以 phpinfo 开头且带 .save/.inc/.backup/.temp/.bak/.old 后缀的环境信息文件备份变体直读；默认动作拦截（全量语料黑 13 / 白 0），可覆盖为观察；风险分值 6")
+	// 619/620 是 matchCIAndAppConfigFile 与 matchUnresolvedScannerPlaceholder
+	// 的硬编码发射点：判据是精确末段集合与路径子串，段序列表无法表达。
+	add("owasp:endpoint:619", string(CatPathTrav), ciAndAppConfigFileDesc,
+		"检测末段精确等于 swagger.yml/keys.yml/appsettings.yml/application-{dev,prod,test}.yml/stages.yml/application.ini/conf.py/credentials.yml/_temp_view/development.yml/settings.yml/local.yml/serverless.yml/docker-compose.{dev,override}.yml/env.backup/wp-config/db.yml/db.config/access.log/nginx.conf/httpd.conf/bitbucket-pipelines.yml/env.test.ini/env.config/routes.ini 的配置、CI、编排、日志与路由文件直链下载；默认动作拦截（全量子请求回放黑 396、白侧总条数 0；其中 64 条此前未被任何规则命中），可覆盖为观察；风险分值 6")
+	add("owasp:endpoint:620", string(CatPathTrav), unresolvedPlaceholderDesc,
+		"检测路径含 %RAND% 字面量的扫描器未替换占位符探测；默认动作拦截（全量子请求回放黑 39 / 白 0），可覆盖为观察；风险分值 6")
+	// 621 是 matchKnownWebshellToolFile 的硬编码发射点：判据是末段精确等于
+	// JexBoss / 常见 JSP Webshell 工具生成的文件名，段序列表无法表达。
+	// 全量语料黑 50 条、白侧总条数 0；其中 16 条此前未被任何规则命中。
+	add("owasp:endpoint:621", string(CatWebshell), webshellToolFileDesc,
+		"检测末段精确等于 jexws.jsp/jexws3.jsp/jexws4.jsp/jexinv.jsp/jexinv3.jsp/jexinv4.jsp/fxcodeshell.jsp 的已知 Webshell 工具固定文件名访问；默认动作拦截（全量子请求回放黑 50 / 白 0），可覆盖为观察；风险分值 8")
+	// 622/623 是 matchCircleCIConfigDirProbe 与 matchWPTinyMCEAssetPrefix 的
+	// 硬编码发射点：判据是「首段固定目录 + 末段扩展名」与「固定多段路径后缀」，
+	// 段序列表无法表达（段数不固定）。
+	add("owasp:endpoint:622", string(CatPathTrav), circleCIConfigDirDesc,
+		"检测 GET/HEAD 且首段为 .circleci、末段以 .yml/.yaml 结尾的 CircleCI 流水线配置与上下文密钥文件直读；默认动作拦截（全量子请求回放黑 20 / 白 0），可覆盖为观察；风险分值 6")
+	add("owasp:endpoint:623", string(CatPathTrav), wpTinyMCEAssetPrefixDesc,
+		"检测 GET 且路径以 /wp-includes/js/tinymce/wp-tinymce.js.gz 结尾、前面带任意目录前缀的 WordPress tinymce 脚本版本枚举；默认动作拦截（全量子请求回放黑 37 / 白 0，本体 22 条由 520 归因），可覆盖为观察；风险分值 6")
+	// 624 是段序列表规则，判据为 POST /actuator/gateway/refresh 的精确段序列。
+	add("owasp:endpoint:624", string(CatCmdInject), actuatorGatewayRefreshDesc,
+		"检测 POST /actuator/gateway/refresh 的 Spring Boot Actuator 网关路由刷新调用（CVE-2022-22947 利用链最后一步）；默认动作拦截（全量子请求回放黑 7 / 白 0，白侧同前缀仅 /actuator/gateway/routes/<随机串>），可覆盖为观察；风险分值 8")
+	add("owasp:endpoint:310", string(CatCmdInject), residualLuciCmdDesc,
+		"检测 GET /cgi-bin/luci/;stok=/locale 且 query 含 form=country 的 OpenWrt 国家码命令注入；风险分值 6")
+	add("owasp:endpoint:319", string(CatCmdInject), residualTemplateInjectDesc,
+		"检测 GET / 且 query 含 %00{. 的 HFS 模板注入探测；风险分值 6")
+	add("owasp:endpoint:320", string(CatPathTrav), residualGraphAPIDesc,
+		"检测路径含 /apps/graphapi/vendor/microsoft/microsoft-graph/tests/GetPhpInfo.php 的 ownCloud 环境变量泄露端点访问；风险分值 6")
+	add("owasp:endpoint:321", string(CatPathTrav), residualEvoxSummaryDesc,
+		"检测 GET /evox/equipment/installedSummary 且无 Referer 的设备信息未授权访问；风险分值 5")
+	add("owasp:endpoint:322", string(CatCmdInject), residualAnyConnectDesc,
+		"检测 POST / 且请求体同时含 config-auth 与 type=\"init\" 的 Cisco AnyConnect 初始化登录提交；部署在 ASA VPN 网关前时应按站点覆盖为观察；风险分值 6")
+	// 625 是 matchResidualAdminProbe 的硬编码发射点：169 只覆盖 /xmlrpc.php
+	// 端点，Nmap 的 http-xmlrpc 脚本把同一信封盲打到根路径，端点规则无法归因。
+	add("owasp:endpoint:625", string(CatCmdInject), rootXMLRPCMethodDesc,
+		"检测 POST / 且请求体含 <methodName>system. 的 XML-RPC 方法枚举盲打载荷（Nmap http-xmlrpc 脚本形态）；默认动作拦截（全量子请求回放黑 45 / 白 0），可覆盖为观察；风险分值 6")
+	add("owasp:endpoint:376", string(CatCmdInject), residualISAPIPictureDesc,
+		"检测 GET /isapi/streaming/channels/<数字>/picture 且无 Referer/Range/Icy-Metadata 三个头的海康 ISAPI 通道抓图未授权访问；风险分值 5")
+	// 406/451 是 matchResidualAdminProbe 的硬编码发射点：406 单段 41 字节
+	// 超出段表上限，451 第三段含逗号且逾 64 字节，均无法放进段序列表。
+	add("owasp:endpoint:406", string(CatPathTrav), residualJiraInsightDesc,
+		residualJiraInsightDesc+"（单段 41 字节超出段表上限，末段字面量判定）；风险分值 5")
+	add("owasp:endpoint:451", string(CatCmdInject), residualTplusAjaxProDesc,
+		residualTplusAjaxProDesc+"（逗号连接类名段，query 含 method=CheckMutex 且 body 含 functionTag）；风险分值 8")
+	// analysis7 落地的 8 条兜底发射点：574/586 是末段后缀判定（复合 SQL 备份
+	// 与 tar 归档），575/587 是末段日志文件 + 首段 host:port 判定，576/577/578
+	// 是路径前缀/段形态判定，580 是 HEAD + /udp/ 前缀 + 无 query 判定；均无法
+	// 放进 sensitiveEndpointRules 的段序列表。
+	add("owasp:endpoint:574", string(CatPathTrav), compositeSQLBackupDesc,
+		compositeSQLBackupDesc+"（.sql.gz/.sql.bz2/.sql.tar.gz/.sql.tar.bz2/.sql.7z/.sql.rar/.sql.zip，仅 GET/HEAD）；风险分值 8")
+	add("owasp:endpoint:575", string(CatPathTrav), residualErrorLogProbeDesc,
+		residualErrorLogProbeDesc+"（末段 error.log/errors.log，白侧存在 1 条反例）；动作恒为观察；风险分值 1")
+	add("owasp:endpoint:586", string(CatPathTrav), tarArchiveBackupDesc,
+		tarArchiveBackupDesc+"（.tar.gz/.tar.bz2，白侧存在固件下载反例）；动作恒为观察；风险分值 1")
+	add("owasp:endpoint:587", string(CatPathTrav), residualErrorLogHostPortDesc,
+		residualErrorLogHostPortDesc+"（首段含 ':' 且末段 error.log/errors.log，仅 GET）；风险分值 6")
+	add("owasp:endpoint:576", string(CatSSRF), residualCDNImageProxyDesc,
+		"检测 GET /cdn-cgi/image/ 前缀且路径含 :// 的 Cloudflare 图片代理外部 URL 抓取探测；风险分值 8")
+	add("owasp:endpoint:577", string(CatSSRF), residualOASTDomainDesc,
+		"检测 GET /service/<纯数字>/<任意段> 三段形态的 OAST 外带域名服务探测；风险分值 8")
+	add("owasp:endpoint:578", string(CatPathTrav), residualUIBaseTraversalDesc,
+		"检测 GET /ui_base/js/ 前缀且路径含 ..%2f 或 %2e%2e 穿越标记的设备 UI 资源探测；风险分值 8")
+	add("owasp:endpoint:580", string(CatCmdInject), residualUDPHeadProbeDesc,
+		"检测 HEAD /udp/ 前缀且无 query 的 UDP 组播地址探测（270 只收 GET 的扩展形态）；风险分值 5")
 	add("owasp:deser:012", string(CatDeserial), "URL 编码 Java 序列化魔数", "检测 URL 编码或十六进制形式的 AC ED 00 05 Java 序列化魔数；风险分值 5")
 	add("owasp:crlf:005", string(CatCRLF), "URL 路径裸 CR/LF", "检测 URL 路径中的裸回车或换行字符；风险分值 5")
 	// owasp:crlf:006 是硬编码发射点（checkCRLF 的 RFC-2047 编码头检查），
@@ -1161,6 +1413,10 @@ func BuiltinRuleDefinitions() []owasp.OWASPRuleCatalog {
 	// owasp:sqli:056 是硬编码发射点（firstOWASPHitWithThresholds 的
 	// query 字面判据），与上述两处同一模式在此登记。
 	add("owasp:sqli:056", string(CatSQLi), "SQL WordPress 插件接口时间盲注", "检测 rest_route=/notificationx/v1/analytics 与 nx_id=sleep(6)-- x 组合的时间盲注；风险分值 6")
+	// owasp:cmd:050 是硬编码发射点（cmd_header_gzip.go 的
+	// CheckCmdHeaderGzipBody）：判据是「cmd 请求头 + gzip 请求体」的
+	// 跨字段组合，无法表达为单目标串正则，故不进入 cmdInjectPatterns。
+	add("owasp:cmd:050", string(CatCmdInject), "命令注入 - cmd 头携带 gzip 载荷", "cmd 请求头非空且请求体为 gzip 流，对应 UFIDA NC CacheInvokeServlet 的压缩命令载荷；风险分值 8")
 
 	items := make([]owasp.OWASPRuleCatalog, 0, len(definitions))
 	for _, item := range definitions {

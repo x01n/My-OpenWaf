@@ -7,8 +7,13 @@ import (
 )
 
 // JS 插件的执行阶段。
+//
+// request 在 WAF 检测之前执行，可改写请求并短路检测；post 在全部内置检测
+// 之后执行，能读到内置判定，核心用途是对误报放行与改写响应；response 在
+// 上游响应到手后执行。三者共用同一份编译与执行语义，只有执行期入口不同。
 const (
 	JSStageRequest  = "request"
+	JSStagePost     = "post"
 	JSStageResponse = "response"
 )
 

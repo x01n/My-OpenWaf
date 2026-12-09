@@ -38,9 +38,26 @@ type DataPlaneMetricsSnapshot struct {
 	WAFBlocks     int64
 	WAFObserves   int64
 	BuiltinHits   int64
-	UptimeSec     int64
-	UniqueIPs     int64
-	AttackIPs     int64
+	// DetectionDegraded 是因检测并发额度不足而降级的阶段次数（按阶段计）。
+	DetectionDegraded int64
+	// InboundConnectionsRejected 是因入站在飞连接上限被立即关闭的连接数。
+	InboundConnectionsRejected int64
+	// HTTP2HandlersRejected 是因 HTTP/2 handler 并发上限被拒绝的请求数。
+	HTTP2HandlersRejected int64
+	UptimeSec             int64
+	UniqueIPs             int64
+	AttackIPs             int64
+
+	// WebSocket 隧道指标：连接生命周期、消息检测与命中计数。
+	WebSocketConnectionsTotal  int64
+	WebSocketConnectionsActive int64
+	// WebSocketConnectionsRejected 是因隧道并发上限被 503 拒绝的握手数。
+	WebSocketConnectionsRejected int64
+	WebSocketMessagesInspected   int64
+	WebSocketInspectHits         int64
+	WebSocketTruncated           int64
+	WebSocketDeflateFailures     int64
+	WebSocketResponseObserves    int64
 }
 
 // UpstreamMetricsSnapshot 是上游健康状态与延迟的时点视图。
@@ -344,6 +361,10 @@ openwaf_gc_pause_total_ns %d
 		}
 	}
 
+	// 阶段级打点是测量基础设施，默认始终开启，不挂 provider：它是进程级固定
+	// 数组，没有订阅者时读取代价仍是 11 次原子读，不随配置变化。
+	body += prometheusPhaseMetrics()
+
 	return body
 }
 
@@ -425,6 +446,18 @@ openwaf_dataplane_waf_actions_total{action="observe"} %d
 # TYPE openwaf_dataplane_builtin_hits_total counter
 openwaf_dataplane_builtin_hits_total %d
 
+# HELP openwaf_dataplane_detection_degraded_total Total detection phase runs skipped by the concurrency gate
+# TYPE openwaf_dataplane_detection_degraded_total counter
+openwaf_dataplane_detection_degraded_total %d
+
+# HELP openwaf_dataplane_inbound_connections_rejected_total Total inbound connections closed by the in-flight connection limit
+# TYPE openwaf_dataplane_inbound_connections_rejected_total counter
+openwaf_dataplane_inbound_connections_rejected_total %d
+
+# HELP openwaf_dataplane_http2_handlers_rejected_total Total requests rejected by the HTTP/2 handler concurrency limit
+# TYPE openwaf_dataplane_http2_handlers_rejected_total counter
+openwaf_dataplane_http2_handlers_rejected_total %d
+
 # HELP openwaf_dataplane_unique_ips_total Total client IP observations seen by data-plane listeners
 # TYPE openwaf_dataplane_unique_ips_total counter
 openwaf_dataplane_unique_ips_total %d
@@ -436,6 +469,38 @@ openwaf_dataplane_attack_ips_total %d
 # HELP openwaf_dataplane_uptime_seconds Seconds since data-plane metrics start
 # TYPE openwaf_dataplane_uptime_seconds gauge
 openwaf_dataplane_uptime_seconds %d
+
+# HELP openwaf_websocket_connections_total Total WebSocket tunnels established
+# TYPE openwaf_websocket_connections_total counter
+openwaf_websocket_connections_total %d
+
+# HELP openwaf_websocket_connections_active WebSocket tunnels currently active
+# TYPE openwaf_websocket_connections_active gauge
+openwaf_websocket_connections_active %d
+
+# HELP openwaf_websocket_connections_rejected_total Total WebSocket handshakes rejected by the tunnel concurrency limit
+# TYPE openwaf_websocket_connections_rejected_total counter
+openwaf_websocket_connections_rejected_total %d
+
+# HELP openwaf_websocket_messages_inspected_total Total WebSocket messages inspected
+# TYPE openwaf_websocket_messages_inspected_total counter
+openwaf_websocket_messages_inspected_total %d
+
+# HELP openwaf_websocket_inspect_hits_total Total WebSocket frame inspection matches
+# TYPE openwaf_websocket_inspect_hits_total counter
+openwaf_websocket_inspect_hits_total %d
+
+# HELP openwaf_websocket_inspect_truncated_total Total WebSocket messages truncated by inspection limits
+# TYPE openwaf_websocket_inspect_truncated_total counter
+openwaf_websocket_inspect_truncated_total %d
+
+# HELP openwaf_websocket_deflate_failures_total Total permessage-deflate decode failures
+# TYPE openwaf_websocket_deflate_failures_total counter
+openwaf_websocket_deflate_failures_total %d
+
+# HELP openwaf_websocket_response_observes_total Total observed-only WebSocket response matches
+# TYPE openwaf_websocket_response_observes_total counter
+openwaf_websocket_response_observes_total %d
 `,
 		snapshot.QPS1s,
 		snapshot.QPS5s,
@@ -446,9 +511,20 @@ openwaf_dataplane_uptime_seconds %d
 		snapshot.WAFBlocks,
 		snapshot.WAFObserves,
 		snapshot.BuiltinHits,
+		snapshot.DetectionDegraded,
+		snapshot.InboundConnectionsRejected,
+		snapshot.HTTP2HandlersRejected,
 		snapshot.UniqueIPs,
 		snapshot.AttackIPs,
 		snapshot.UptimeSec,
+		snapshot.WebSocketConnectionsTotal,
+		snapshot.WebSocketConnectionsActive,
+		snapshot.WebSocketConnectionsRejected,
+		snapshot.WebSocketMessagesInspected,
+		snapshot.WebSocketInspectHits,
+		snapshot.WebSocketTruncated,
+		snapshot.WebSocketDeflateFailures,
+		snapshot.WebSocketResponseObserves,
 	)
 }
 

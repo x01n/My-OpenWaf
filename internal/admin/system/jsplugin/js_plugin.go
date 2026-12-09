@@ -153,11 +153,32 @@ func validateEnabledJSPlugin(ctx context.Context, item *store.JSPlugin, loadEngi
 		}
 		return jsplugin.ValidateResponseMutationPlan(respPlan)
 	}
+	// post 与 review 共用请求快照与 MutationPlan 契约，但必须走各自的阶段入口：
+	// 用 request 入口会因阶段不匹配拒绝脚本，已启用的脚本将永远无法装载生效。
+	switch item.Stage {
+	case store.JSStagePost:
+		plan, err := engine.ValidatePost(ctx, script, jsplugin.CanonicalValidationRequest(siteID))
+		if err != nil {
+			return err
+		}
+		return jsplugin.ValidateMutationPlan(plan)
+	case jsplugin.StageReview:
+		plan, err := engine.ValidateReview(ctx, script, jsplugin.CanonicalValidationRequest(siteID))
+		if err != nil {
+			return err
+		}
+		return jsplugin.ValidateMutationPlan(plan)
+	}
 	plan, err := engine.Validate(ctx, script, jsplugin.CanonicalValidationRequest(siteID))
 	if err != nil {
 		return err
 	}
-	return jsplugin.ValidateMutationPlan(plan)
+	if err := jsplugin.ValidateMutationPlan(plan); err != nil {
+		return err
+	}
+	// 严格词汇校验只在管理端起效（数据面保持宽松过滤语义）：
+	// hook 命名规则与合法 phase 白名单拼错时在此暴露，而不是保存后静默失效。
+	return jsplugin.ValidateDeclaredPhases(plan)
 }
 
 func writeJSPluginPersistenceValidationError(c *app.RequestContext, err error) bool {
@@ -383,8 +404,8 @@ func ValidateJSPlugin(loadEngines ...func() *jsplugin.Engine) app.HandlerFunc {
 			c.JSON(400, map[string]string{"error": "请求体格式无效"})
 			return
 		}
-		if req.Stage != store.JSStageRequest && req.Stage != store.JSStageResponse {
-			c.JSON(400, map[string]string{"error": "stage must be request or response"})
+		if !jsplugin.ValidStage(req.Stage) {
+			c.JSON(400, map[string]string{"error": "stage must be request, post, response or review"})
 			return
 		}
 		if req.TimeoutMS != nil && (*req.TimeoutMS < 0 || *req.TimeoutMS > jsMaxTimeoutMS) {
@@ -442,8 +463,8 @@ func DryRunJSPlugin(loadEngine func() *jsplugin.Engine) app.HandlerFunc {
 			c.JSON(400, map[string]string{"error": "请求体格式无效"})
 			return
 		}
-		if req.Stage != store.JSStageRequest && req.Stage != store.JSStageResponse {
-			c.JSON(400, map[string]string{"error": "stage must be request or response"})
+		if !jsplugin.ValidStage(req.Stage) {
+			c.JSON(400, map[string]string{"error": "stage must be request, post, response or review"})
 			return
 		}
 		if req.TimeoutMS < 0 || req.TimeoutMS > jsMaxTimeoutMS {
@@ -476,16 +497,34 @@ func DryRunJSPlugin(loadEngine func() *jsplugin.Engine) app.HandlerFunc {
 		started := time.Now()
 		var result any
 		var planErr error
-		if req.Stage == store.JSStageResponse {
+		switch {
+		case req.Stage == store.JSStageResponse:
 			var respPlan jsplugin.ResponseMutationPlan
-			respPlan, planErr = engine.ExecuteResponse(ctx, script, buildJSDryRunResponseSnapshot(req.SampleResponse))
+			respPlan, planErr = engine.ExecuteResponseDryRun(ctx, script, buildJSDryRunResponseSnapshot(req.SampleResponse))
 			if planErr == nil {
 				planErr = jsplugin.ValidateResponseMutationPlan(respPlan)
 			}
 			result = respPlan
-		} else {
+		case req.Stage == store.JSStagePost:
+			// 后置试运行：与 review 相同走请求快照路径，样例请求里可携带
+			// verdict 子对象模拟内置判定，让脚本的后置分支在保存前可见。
+			var postPlan jsplugin.MutationPlan
+			postPlan, planErr = engine.ExecutePostDryRun(ctx, script, buildJSDryRunReviewSnapshot(req.SampleRequest))
+			if planErr == nil {
+				planErr = jsplugin.ValidateMutationPlan(postPlan)
+			}
+			result = postPlan
+		case req.Stage == jsplugin.StageReview:
+			// 复核试运行：样例请求里可携带 verdict 子对象模拟原终态。
+			var reviewPlan jsplugin.MutationPlan
+			reviewPlan, planErr = engine.ExecuteReviewDryRun(ctx, script, buildJSDryRunReviewSnapshot(req.SampleRequest))
+			if planErr == nil {
+				planErr = jsplugin.ValidateMutationPlan(reviewPlan)
+			}
+			result = reviewPlan
+		default:
 			var requestPlan jsplugin.MutationPlan
-			requestPlan, planErr = engine.Execute(ctx, script, buildJSDryRunSnapshot(req.SampleRequest))
+			requestPlan, planErr = engine.ExecuteDryRun(ctx, script, buildJSDryRunSnapshot(req.SampleRequest))
 			if planErr == nil {
 				planErr = jsplugin.ValidateMutationPlan(requestPlan)
 			}
@@ -543,6 +582,53 @@ func buildJSDryRunSnapshot(sample map[string]any) jsplugin.RequestSnapshot {
 	}
 	snapshot.Headers = jsStringMapFromSample(sample["headers"])
 	snapshot.QueryParams = jsStringMapFromSample(sample["query_params"])
+	return snapshot
+}
+
+/**
+ * buildJSDryRunReviewSnapshot 在请求快照基础上补充复核阶段的原终态信息。
+ *
+ * 样例请求可携带 "verdict" 子对象模拟被拦截的终态（键名与 ReviewVerdict
+ * 的 json tag 一致）；缺省时只标记 matched=true，脚本仍可验证基本分支。
+ * 与 buildJSDryRunSnapshot 一致，取不到目标类型的字段一律跳过。
+ *
+ * @param sample dry-run 请求里的 sample_request 对象，可为 nil。
+ * @return 已填充 verdict 的只读请求快照。
+ */
+func buildJSDryRunReviewSnapshot(sample map[string]any) jsplugin.RequestSnapshot {
+	snapshot := buildJSDryRunSnapshot(sample)
+	verdict := &jsplugin.ReviewVerdict{Matched: true}
+	if raw, ok := sample["verdict"].(map[string]any); ok {
+		for key, target := range map[string]*string{
+			"phase":         &verdict.Phase,
+			"action":        &verdict.Action,
+			"category":      &verdict.Category,
+			"rule_id_str":   &verdict.RuleIDStr,
+			"rule_name":     &verdict.RuleName,
+			"rule_desc":     &verdict.RuleDesc,
+			"match_desc":    &verdict.MatchDesc,
+			"match_snippet": &verdict.MatchSnippet,
+			"redirect_to":   &verdict.RedirectTo,
+		} {
+			if value, ok := raw[key].(string); ok {
+				*target = value
+			}
+		}
+		if items, ok := raw["tags"].([]any); ok {
+			for _, item := range items {
+				if text, ok := item.(string); ok {
+					verdict.Tags = append(verdict.Tags, text)
+				}
+			}
+		}
+		if value, ok := raw["status_code"].(float64); ok {
+			verdict.StatusCode = int(value)
+		}
+		if value, ok := raw["rule_id"].(float64); ok {
+			verdict.RuleID = uint(value)
+		}
+	}
+	snapshot.Verdict = verdict
 	return snapshot
 }
 
@@ -702,8 +788,8 @@ func applyJSPluginRequest(item *store.JSPlugin, req jsPluginRequest, creating bo
 		return "source is required"
 	}
 	if stage := strings.TrimSpace(req.Stage); stage != "" {
-		if stage != store.JSStageRequest && stage != store.JSStageResponse {
-			return "stage must be request or response"
+		if !jsplugin.ValidStage(stage) {
+			return "stage must be request, post, response or review"
 		}
 		updated.Stage = stage
 	} else if creating {

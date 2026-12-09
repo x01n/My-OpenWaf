@@ -141,7 +141,7 @@ func loadLuaPlugins(db *gorm.DB) ([]*luaplugin.Script, map[string]string, error)
 			if errs == nil {
 				errs = make(map[string]string)
 			}
-			errs[row.Name] = "unsupported stage " + row.Stage + " (want pre or post)"
+			errs[row.Name] = "unsupported stage " + row.Stage + " (want pre, post or response)"
 			continue
 		}
 

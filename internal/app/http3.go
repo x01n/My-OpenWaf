@@ -23,6 +23,8 @@ import (
 	"unsafe"
 
 	"My-OpenWaf/internal/dataplane"
+	dpmetrics "My-OpenWaf/internal/dataplane/metrics"
+	"My-OpenWaf/internal/netcfg"
 	snapshotpkg "My-OpenWaf/internal/snapshot"
 	"My-OpenWaf/internal/upstream"
 	"My-OpenWaf/internal/waf/bot/tlsfp"
@@ -252,6 +254,13 @@ type http3LoopbackCancelContextKey struct{}
 type http3LoopbackRequestStateContextKey struct{}
 
 type http3OriginalRequestContextKey struct{}
+
+// http3ResolvedTCPBindContextKey 承载 handler 入口已解析出的回环 TCP 绑定。
+//
+// handler 必须先解析出 targetBind 才能决定 502 还是继续代理；proxy.Rewrite
+// 随后又要用同一个绑定改写出站 URL。把结果放进 context 让 Rewrite 直接复用，
+// 避免每请求重复执行 NormalizeMatchHost（含 net.ParseIP）与通配匹配。
+type http3ResolvedTCPBindContextKey struct{}
 
 // http3QUICConnContextKey 承载该连接对应的 *quic.Conn。
 //
@@ -748,12 +757,24 @@ type http3AltSvcAdvertisement struct {
 	routeTable http3RouteTable
 }
 
+// defaultHTTP3MaxIncomingStreams 是未显式配置并发流上限时的历史默认值。
+const defaultHTTP3MaxIncomingStreams = 256
+
 type HTTP3ServerConfig struct {
 	Bind       string
 	RouteTable http3RouteTable
 	TLSConfig  *tls.Config
 	Log        *slog.Logger
 	Allow0RTT  bool
+	// NetworkParams 是全局网络参数中的 QUIC 服务端组（snapshot 装配注入）。
+	// 零值表示使用包内默认（与配置化之前的历史硬编码完全一致），
+	// 保证直连构造 NewHTTP3Server 的调用方与测试行为不变。
+	NetworkParams netcfg.ServerQUICConfig
+	// MaxIncomingStreams 与 h1/h2 的 HTTP2Config.MaxConcurrentStreams 对齐：
+	// 同一站点经 h2 与 h3 的并发流上限必须一致，否则攻击者可择宽松协议
+	// 增加单连接并发流并放大服务端资源占用。零值回退历史默认 256；正数一律
+	// 钳到 snapshot.MaxHTTP2ConcurrentStreams（与 h2 同一硬顶）。
+	MaxIncomingStreams int64
 	// MaxHeaderBytes 与 h1/h2 的 HTTP2Config.MaxHeaderBytes 对齐，
 	// 避免 h3 沿用 http.DefaultMaxHeaderBytes 造成同一站点不同协议的
 	// 头部上限不一致（h3 更宽松时也无法被 WAF 规则前的解析层挡住）。
@@ -761,6 +782,9 @@ type HTTP3ServerConfig struct {
 	// IdleTimeout 是 HTTP/3 应用层空闲超时，与 h1/h2 的
 	// HTTP2Config.IdleTimeoutSeconds 对齐。零值表示不超时。
 	IdleTimeout time.Duration
+	// Metrics 是可选的传输层计数器（h3 连接/流数、0-RTT 接受与拒绝）。
+	// 为 nil 时全部计数为 no-op，不影响监听行为。
+	Metrics *dpmetrics.Metrics
 }
 
 /**
@@ -769,21 +793,70 @@ type HTTP3ServerConfig struct {
  * h3 的头部上限与空闲超时必须与 h1/h2 采用同一份 HTTP2Config：同一站点在
  * 不同协议下若上限不同，攻击者可以择宽松协议绕过 WAF 规则之前的解析层限制。
  *
- * @param plan 监听计划（bind、路由表、TLS 配置）。
- * @param sn   当前快照；nil 时使用默认 HTTP2 配置。
- * @param log  该监听的日志器。
+ * @param plan    监听计划（bind、路由表、TLS 配置）。
+ * @param sn      当前快照；nil 时使用默认 HTTP2 配置。
+ * @param log     该监听的日志器。
+ * @param metrics 进程级数据面指标，可为 nil（此时不统计传输层计数）。
  * @return 已注册监听计划的 HTTP/3 服务实例。
  */
-func newHTTP3ServerFromPlan(plan http3ServerPlan, sn *snapshotpkg.Snapshot, log *slog.Logger) *HTTP3Server {
+/**
+ * normalizeHTTP3ServerParams 把 QUIC 服务端参数组的零值字段填回默认，
+ * 并把超出硬顶的并发流上限钳回合法范围。
+ *
+ * 快照装配路径已在 netcfg.LoadConfig 中完成「默认打底 + JSON 覆盖 + 截断」，
+ * 此处覆盖的是直连构造 NewHTTP3Server 的调用方（测试等）：字段全零时其行为
+ * 必须与配置化之前的历史硬编码一致；显式传入越界值时不能把 quic-go 暴露给
+ * 事实上的无上限。
+ *
+ * @param p 配置的 QUIC 服务端参数组（可能全零）。
+ * @return 填齐默认并钳制后的参数组。
+ */
+func normalizeHTTP3ServerParams(p netcfg.ServerQUICConfig) netcfg.ServerQUICConfig {
+	defaults := netcfg.DefaultConfig().ServerQUIC
+	if p.MaxIdleTimeoutSeconds <= 0 {
+		p.MaxIdleTimeoutSeconds = defaults.MaxIdleTimeoutSeconds
+	}
+	if p.KeepAlivePeriodSeconds <= 0 || p.KeepAlivePeriodSeconds >= p.MaxIdleTimeoutSeconds {
+		p.KeepAlivePeriodSeconds = defaults.KeepAlivePeriodSeconds
+	}
+	if p.MaxIncomingUniStreams <= 0 {
+		p.MaxIncomingUniStreams = defaults.MaxIncomingUniStreams
+	}
+	if p.MaxIncomingUniStreams > netcfg.MaxServerIncomingStreams {
+		p.MaxIncomingUniStreams = netcfg.MaxServerIncomingStreams
+	}
+	if p.InitialStreamReceiveWindow <= 0 {
+		p.InitialStreamReceiveWindow = defaults.InitialStreamReceiveWindow
+	}
+	if p.MaxStreamReceiveWindow <= 0 {
+		p.MaxStreamReceiveWindow = defaults.MaxStreamReceiveWindow
+	}
+	if p.InitialConnectionReceiveWindow <= 0 {
+		p.InitialConnectionReceiveWindow = defaults.InitialConnectionReceiveWindow
+	}
+	if p.MaxConnectionReceiveWindow <= 0 {
+		p.MaxConnectionReceiveWindow = defaults.MaxConnectionReceiveWindow
+	}
+	return p
+}
+
+func newHTTP3ServerFromPlan(plan http3ServerPlan, sn *snapshotpkg.Snapshot, log *slog.Logger, metrics *dpmetrics.Metrics) *HTTP3Server {
 	http2cfg := effectiveHTTP2Config(sn)
+	networkParams := netcfg.DefaultConfig().ServerQUIC
+	if sn != nil {
+		networkParams = sn.NetworkParams.ServerQUIC
+	}
 	return NewHTTP3Server(HTTP3ServerConfig{
-		Bind:           plan.Bind,
-		RouteTable:     plan.RouteTable,
-		TLSConfig:      plan.TLSConfig,
-		Log:            log,
-		Allow0RTT:      h3Allow0RTT(sn),
-		MaxHeaderBytes: http2cfg.MaxHeaderBytes,
-		IdleTimeout:    time.Duration(http2cfg.IdleTimeoutSeconds) * time.Second,
+		Bind:               plan.Bind,
+		RouteTable:         plan.RouteTable,
+		TLSConfig:          plan.TLSConfig,
+		Log:                log,
+		Allow0RTT:          h3Allow0RTT(sn),
+		NetworkParams:      networkParams,
+		MaxIncomingStreams: int64(http2cfg.MaxConcurrentStreams),
+		MaxHeaderBytes:     http2cfg.MaxHeaderBytes,
+		IdleTimeout:        time.Duration(http2cfg.IdleTimeoutSeconds) * time.Second,
+		Metrics:            metrics,
 	})
 }
 
@@ -879,6 +952,11 @@ func NewHTTP3Server(cfg HTTP3ServerConfig) *HTTP3Server {
 			pr.Out.URL.Host = ""
 			return
 		}
+		// handler 已为同一请求解析过绑定，改用 context 里的结果，省掉一次
+		// NormalizeMatchHost 与通配匹配（含 net.ParseIP）。
+		if cached, ok := pr.In.Context().Value(http3ResolvedTCPBindContextKey{}).(string); ok && cached != "" {
+			targetBind = cached
+		}
 
 		originalHost := pr.In.Host
 		pr.Out.URL.Scheme = "https"
@@ -951,25 +1029,46 @@ func NewHTTP3Server(cfg HTTP3ServerConfig) *HTTP3Server {
 		// clearInternalHTTP3TLSHeaders 中删除，这里再按连接状态设置。
 		if http3RequestUsedZeroRTT(pr.In) {
 			pr.Out.Header.Set(dataplane.InternalHTTP3ZeroRTTHeader, "1")
+			// RFC 8470 §5.1：中间件把可能被重放的早期数据请求转发给下一跳时，
+			// 必须带上 Early-Data: 1，除非请求已带同名字段（转发路径会原样保留
+			// 客户端带来的值）。WAF 在这里是「终止 0-RTT 并向源站前转」的
+			// 中间件；不发这个标记，源站就无从区分重放请求，0-RTT 防护在最后
+			// 一跳断掉。上游若是 h3/h2/h1 都会按普通头转发。
+			pr.Out.Header.Set("Early-Data", "1")
 		}
 	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 每条 h3 请求独占一条双向流，进入 handler 即代表流已建立并被受理。
+		// 放在 0-RTT 判定之前：被 425 打回的早期请求同样占用过一条流，
+		// 漏计会让 0-RTT rejected 与 streams 两个口径对不上。
+		if cfg.Metrics != nil {
+			cfg.Metrics.RecordH3Stream()
+		}
 		// RFC 9114 §8.1：0-RTT 数据可被重放，服务端必须自行防护。
 		// 只放行 RFC 9110 定义的安全方法；其余方法在握手完成（1-RTT）前不处理，
 		// 回 425 Too Early 让客户端重发，从根上消除重放窗口。
-		if http3RequestUsedZeroRTT(r) && !http3ZeroRTTMethodAllowed(r.Method) {
-			// 用 Debug 级别：攻击者可以用 0-RTT POST 刷这条日志，Warn 会变成
-			// 日志放大面。真正需要统计时读访问日志的 425 + zero_rtt 维度。
-			if cfg.Log != nil {
-				cfg.Log.Debug("http3 0-RTT request rejected",
-					slog.String("method", r.Method),
-					slog.String("host", r.Host),
-					slog.String("path", r.URL.Path))
+		if http3RequestUsedZeroRTT(r) {
+			if !http3ZeroRTTMethodAllowed(r.Method) {
+				if cfg.Metrics != nil {
+					cfg.Metrics.RecordH3ZeroRTTRejected()
+				}
+				// 用 Debug 级别：攻击者可以用 0-RTT POST 刷这条日志，Warn 会变成
+				// 日志放大面。真正需要统计时读 openwaf_dataplane_h3_0rtt_requests_total
+				// 的 rejected 维度，以及客户端重发后落在访问日志里的正式请求。
+				if cfg.Log != nil {
+					cfg.Log.Debug("http3 0-RTT request rejected",
+						slog.String("method", r.Method),
+						slog.String("host", r.Host),
+						slog.String("path", r.URL.Path))
+				}
+				w.Header().Set("Retry-After", "0")
+				http.Error(w, "0-RTT request requires handshake completion", http.StatusTooEarly)
+				return
 			}
-			w.Header().Set("Retry-After", "0")
-			http.Error(w, "0-RTT request requires handshake completion", http.StatusTooEarly)
-			return
+			if cfg.Metrics != nil {
+				cfg.Metrics.RecordH3ZeroRTTAccepted()
+			}
 		}
 		targetBind, ok := resolveHTTP3TCPBind(cfg.RouteTable, r)
 		if !ok {
@@ -981,6 +1080,7 @@ func NewHTTP3Server(cfg HTTP3ServerConfig) *HTTP3Server {
 		state := &http3LoopbackRequestState{}
 		ctx = context.WithValue(ctx, http3OriginalRequestContextKey{}, r)
 		ctx = context.WithValue(ctx, http3LoopbackRequestStateContextKey{}, state)
+		ctx = context.WithValue(ctx, http3ResolvedTCPBindContextKey{}, targetBind)
 		context.AfterFunc(ctx, func() {
 			_ = state.Cancel()
 		})
@@ -1016,13 +1116,39 @@ func NewHTTP3Server(cfg HTTP3ServerConfig) *HTTP3Server {
 		tlsCfg.MaxVersion = tls.VersionTLS13
 	}
 
+	// 并发双向流上限对齐 HTTP2Config.MaxConcurrentStreams（经
+	// newHTTP3ServerFromPlan 注入）；直接构造未设置时回退历史默认，
+	// 避免 0 值（quic-go 语义为不接受任何流）破坏直连调用方。
+	maxIncomingStreams := cfg.MaxIncomingStreams
+	if cfg.NetworkParams.MaxIncomingStreams > 0 {
+		maxIncomingStreams = cfg.NetworkParams.MaxIncomingStreams
+	}
+	if maxIncomingStreams <= 0 {
+		maxIncomingStreams = defaultHTTP3MaxIncomingStreams
+	}
+	// 与 h2 的 SETTINGS_MAX_CONCURRENT_STREAMS 使用同一硬顶：配置层已归一化，
+	// 这里再钳一次是为了覆盖直连构造 NewHTTP3Server 的调用方（测试、未来装配
+	// 路径）。缺这一步时，任何绕过 netcfg 的调用都能把单连接并发流配成事实上
+	// 的无上限——单个对端即可按流线性放大内存，正是注释里刻意避免的 DoS 面。
+	if maxIncomingStreams > int64(snapshotpkg.MaxHTTP2ConcurrentStreams) {
+		maxIncomingStreams = int64(snapshotpkg.MaxHTTP2ConcurrentStreams)
+	}
+
+	// 全局网络参数的 QUIC 服务端组：字段缺失（零值）时用包内默认填齐，
+	// 与配置化之前 http3.go 的历史硬编码逐一相同。
+	quicServerParams := normalizeHTTP3ServerParams(cfg.NetworkParams)
+
+	// H3 入站连接上限：0 表示不限制（与配置化之前一致）。QUIC 无 accept 队列，
+	// 只能在 ConnContext 里拒绝超限连接，详见 quicConnLimiter 的说明。
+	inboundLimit := newQUICConnLimiter(quicServerParams.MaxConnections)
+
 	h3Server := &http3.Server{
 		Addr:      cfg.Bind,
 		Handler:   handler,
 		TLSConfig: tlsCfg,
 		// EnableDatagrams 与 QUICConfig.EnableDatagrams 同时开启，
 		// 让 h3 传输能力符合 RFC 9297（HTTP Datagrams / WebTransport 基础）。
-		EnableDatagrams: true,
+		EnableDatagrams: quicServerParams.EnableDatagrams,
 		MaxHeaderBytes:  cfg.MaxHeaderBytes,
 		IdleTimeout:     cfg.IdleTimeout,
 		QUICConfig: &quic.Config{
@@ -1030,32 +1156,62 @@ func NewHTTP3Server(cfg HTTP3ServerConfig) *HTTP3Server {
 			// 是否接受由上层配置决定，此处仅透传。应用层还会对非安全方法回 425。
 			Allow0RTT: cfg.Allow0RTT,
 			// EnableDatagrams 开启 QUIC DATAGRAM 帧支持（RFC 9221）。
-			EnableDatagrams: true,
-			// 显式设为 30s（与 quic-go 默认一致），无活动连接超时回收，避免空闲 QUIC 连接长期占用。
-			MaxIdleTimeout: 30 * time.Second,
-			// 周期性保活包（取 MaxIdleTimeout 一半），维持长连接不被 NAT/对端超时断开，
-			// 从而复用已建立的 QUIC 连接、减少重复握手。
-			KeepAlivePeriod: 15 * time.Second,
-			// 单连接并发双向流上限。默认 100 对反代偏低；显式设为 256 提升多路
-			// 复用并发。刻意不设为 -1（无上限）：那会让单个对端无限开流，
+			EnableDatagrams: quicServerParams.EnableDatagrams,
+			// 无活动连接超时回收，避免空闲 QUIC 连接长期占用（默认 30s，
+			// 与 quic-go 默认一致）。
+			MaxIdleTimeout: time.Duration(quicServerParams.MaxIdleTimeoutSeconds) * time.Second,
+			// 周期性保活包（须小于 MaxIdleTimeout），维持长连接不被 NAT/对端
+			// 超时断开，从而复用已建立的 QUIC 连接、减少重复握手。
+			KeepAlivePeriod: time.Duration(quicServerParams.KeepAlivePeriodSeconds) * time.Second,
+			// 单连接并发双向流上限。与 HTTP2Config.MaxConcurrentStreams 对齐；
+			// 刻意不设为 -1（无上限）：那会让单个对端无限开流，
 			// 内存仅受连接接收窗口约束，构成 DoS 面。
-			MaxIncomingStreams: 256,
-			// 单向流只用于 H3 控制流等极少数场景，保持 quic-go 默认 100 已充足；
+			MaxIncomingStreams: maxIncomingStreams,
+			// 单向流只用于 H3 控制流等极少数场景，默认 100 已充足；
 			// 显式写出以固定行为，避免依赖库默认值变化。
-			MaxIncomingUniStreams: 100,
+			MaxIncomingUniStreams: quicServerParams.MaxIncomingUniStreams,
 			// 流接收窗口：初始 2MB，最大 6MB（quic-go 默认 512KB/6MB），
 			// 反代场景大响应体受益于更大初始窗口避免流控暂停。
-			InitialStreamReceiveWindow:     2 << 20,
-			MaxStreamReceiveWindow:         6 << 20,
-			InitialConnectionReceiveWindow: 4 << 20,
-			MaxConnectionReceiveWindow:     15 << 20,
+			InitialStreamReceiveWindow:     uint64(quicServerParams.InitialStreamReceiveWindow),
+			MaxStreamReceiveWindow:         uint64(quicServerParams.MaxStreamReceiveWindow),
+			InitialConnectionReceiveWindow: uint64(quicServerParams.InitialConnectionReceiveWindow),
+			MaxConnectionReceiveWindow:     uint64(quicServerParams.MaxConnectionReceiveWindow),
+			// 0 = 库默认（不去动它），>0 时为显式设置的初始数据报大小。
+			InitialPacketSize: quicServerParams.InitialPacketSize,
 		},
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			if conn == nil {
 				return ctx
 			}
+			// 入站连接上限：ConnContext 对每条新建连接恰好调用一次，是 QUIC
+			// 侧唯一的限流点（QUIC 没有 accept 队列）。超限连接立刻以
+			// 应用层错误关闭，不进入请求处理，也不占用后续的指纹与指标记账。
+			// 用应用层错误码而非传输层错误：传输层错误在 0-RTT 早期数据阶段
+			// 无法回送，对端只会看到超时，应用层 CONNECTION_REFUSED 语义等价
+			// 且在握手后立即可见。
+			if inboundLimit != nil {
+				if !inboundLimit.tryAcquire() {
+					if cfg.Metrics != nil {
+						cfg.Metrics.RecordInboundConnectionRejected()
+					}
+					// H3_EXCESSIVE_LOAD 是 HTTP/3 为「服务端过载、请稍后重试」
+					// 定义的应用层错误码，比传输层错误在 0-RTT 早期数据阶段
+					// 更可靠地回送给对端。
+					_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeExcessiveLoad), "inbound connection limit exceeded")
+					return ctx
+				}
+				// 槽位必须由连接收盘释放：正常关闭、空闲超时、对端重置都走
+				// conn.Context() 取消，因此不会泄漏配额。
+				context.AfterFunc(conn.Context(), inboundLimit.release)
+			}
 			// 连接级状态（0-RTT）只能从 *quic.Conn 读取，必须在此保留引用。
 			ctx = context.WithValue(ctx, http3QUICConnContextKey{}, conn)
+			// 连接生命周期指标：ConnContext 每建立一条 QUIC 连接调用一次，
+			// conn.Context() 在连接关闭时取消，用它配对 active gauge。
+			if cfg.Metrics != nil {
+				cfg.Metrics.RecordH3ConnectionOpened()
+				context.AfterFunc(conn.Context(), cfg.Metrics.RecordH3ConnectionClosed)
+			}
 			if fp, ok := handshakeFingerprints.Take(conn.LocalAddr(), conn.RemoteAddr()); ok {
 				ctx = contextWithHTTP3TLSFingerprint(ctx, fp)
 			}
@@ -2117,7 +2273,7 @@ func http3ListenerFingerprint(udpBind string, runtimes []snapshotpkg.SiteRuntime
 
 	for _, rt := range runtimes {
 		site := rt.Site
-		effectiveNetwork, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, rt.NetworkDefaults, rt.TLSDefaults)
+		effectiveNetwork, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, rt.NetworkDefaults)
 		effectiveMinTLS, effectiveMaxTLS, effectiveCiphers := snapshotpkg.EffectiveSiteTLS(site.MinTLSVersion, site.MaxTLSVersion, site.CipherSuites, rt.TLSDefaults)
 		fmt.Fprintf(h, " site=%d bind=%s host=%s tls=%v network=%s min=%s max=%s alpn=%s",
 			site.ID,
@@ -2194,6 +2350,9 @@ func http3ListenerFingerprint(udpBind string, runtimes []snapshotpkg.SiteRuntime
 		for _, stateKey := range relevantStateKeys {
 			fmt.Fprintf(h, " sni=%s:state=%s", stateKey, sn.SiteTLSCertStateBySNI[stateKey])
 		}
+		// 全局网络参数参与指纹：QUIC 传输参数或 TCP 调优任一变化都触发
+		// h3 监听重建（在途连接被优雅 Shutdown，属半热生效语义）。
+		fmt.Fprintf(h, " network_params=%s", sn.NetworkParams.Fingerprint())
 	}
 
 	return hex.EncodeToString(h.Sum(nil))[:16]
@@ -2232,11 +2391,11 @@ func shouldEnableHTTP3(alpnStr string, defaults ...snapshotpkg.NetworkDefaults) 
 	}
 	if strings.TrimSpace(alpnStr) == "" {
 		if len(defaults) == 0 {
-			alpnStr = snapshotpkg.DefaultTLSDefaults().DefaultALPN
+			alpnStr = snapshotpkg.DefaultNetworkDefaults().DefaultALPN
 		} else {
 			alpnStr = defaults[0].DefaultALPN
 			if strings.TrimSpace(alpnStr) == "" {
-				alpnStr = snapshotpkg.DefaultTLSDefaults().DefaultALPN
+				alpnStr = snapshotpkg.DefaultNetworkDefaults().DefaultALPN
 			}
 		}
 	}
@@ -2251,6 +2410,6 @@ func effectiveHTTP3Enabled(siteRT snapshotpkg.SiteRuntime) bool {
 	if defaults == (snapshotpkg.NetworkDefaults{}) {
 		defaults = snapshotpkg.DefaultNetworkDefaults()
 	}
-	_, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, defaults, siteRT.TLSDefaults)
+	_, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, defaults)
 	return shouldEnableHTTP3(effectiveALPN, defaults)
 }

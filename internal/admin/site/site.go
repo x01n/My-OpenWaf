@@ -129,6 +129,7 @@ func ListSites(repo *repository.SiteRepo, listenerRepo *repository.SiteListenerR
 			}
 
 			redactUpstreamClientKey(&item)
+			redactSiteForwardingKeys(&item)
 			respItems = append(respItems, siteListItem{
 				Site:                 item,
 				ListenerSummary:      listenerSummary,
@@ -154,6 +155,7 @@ func GetSite(repo *repository.SiteRepo) app.HandlerFunc {
 			return
 		}
 		redactUpstreamClientKey(item)
+		redactSiteForwardingKeys(item)
 		c.JSON(200, item)
 	}
 }
@@ -205,6 +207,10 @@ func CreateSite(repo *repository.SiteRepo, certRepo *repository.CertificateRepo,
 			c.JSON(400, map[string]string{"error": err.Error()})
 			return
 		}
+		if err := normalizeAndValidateSiteForwardingRules(&item, ""); err != nil {
+			c.JSON(400, map[string]string{"error": err.Error()})
+			return
+		}
 		if err := shared.ValidateSiteUpstreamURLs(item.UpstreamURLs); err != nil {
 			c.JSON(400, map[string]string{"error": err.Error()})
 			return
@@ -239,6 +245,7 @@ func CreateSite(repo *repository.SiteRepo, certRepo *repository.CertificateRepo,
 		}
 		// 在 reload（可能回显 item）与任何响应分支之前脱敏，私钥绝不进入响应体。
 		redactUpstreamClientKey(&item)
+		redactSiteForwardingKeys(&item)
 		if err := reload(); err != nil {
 			c.JSON(500, map[string]any{"error": "config applied but reload failed: " + err.Error(), "item": item})
 			return
@@ -260,6 +267,8 @@ func UpdateSite(repo *repository.SiteRepo, certRepo *repository.CertificateRepo,
 			return
 		}
 		body := c.Request.Body()
+		// 规则私钥在 API 输出时已脱敏，保存前需要原始值才能在编辑时沿用。
+		previousForwardingRules := existing.ForwardingRules
 		if err := shared.BindSiteFromRequestBody(body, existing); err != nil {
 			c.JSON(400, map[string]string{"error": err.Error()})
 			return
@@ -300,6 +309,12 @@ func UpdateSite(repo *repository.SiteRepo, certRepo *repository.CertificateRepo,
 		if err := validateSiteCache(existing); err != nil {
 			c.JSON(400, map[string]string{"error": err.Error()})
 			return
+		}
+		if siteRequestHasField(body, "forwarding_rules") {
+			if err := normalizeAndValidateSiteForwardingRules(existing, previousForwardingRules); err != nil {
+				c.JSON(400, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if siteRequestHasField(body, "upstream_urls") {
 			if err := shared.ValidateSiteUpstreamURLs(existing.UpstreamURLs); err != nil {
@@ -357,6 +372,7 @@ func UpdateSite(repo *repository.SiteRepo, certRepo *repository.CertificateRepo,
 		}
 		// 在 reload（可能回显 item）与任何响应分支之前脱敏，私钥绝不进入响应体。
 		redactUpstreamClientKey(existing)
+		redactSiteForwardingKeys(existing)
 		if err := reload(); err != nil {
 			c.JSON(500, map[string]any{"error": "config applied but reload failed: " + err.Error(), "item": existing})
 			return

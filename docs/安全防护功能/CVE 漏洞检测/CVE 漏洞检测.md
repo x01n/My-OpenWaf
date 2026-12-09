@@ -183,17 +183,18 @@ PH-->>C : "action.Result（terminal 或 pass）"
 
 | 检测器 | 子检测器规则（rules 数组） | 注册表规则（init Register） | 敏感度跳过键 |
 |---|:--:|:--:|---|
-| 通用 GeneralCVEDetector | 34 | 31 | `cve_general` |
+| 通用 GeneralCVEDetector | 34 | 33 | `cve_general` |
 | PHP PHPCVEDetector | 10 | 2 | `cve_php` |
 | Java JavaCVEDetector | 10 | 2 | `cve_java` |
 | Node NodeCVEDetector | 11 | 2 | `cve_node` |
-| 合计 | 65 | 37 | — |
+| 合计 | 65 | 39 | — |
 
-> 数字口径：子检测器规则按各文件 `New*CVEDetector` 中 `cveID:` 条目计数；注册表规则按 `globalCVERuleRegistry.Register(&CVERule{` 计数。同一 CVE 编号可能在两种载体中重复（如 `CVE-2021-44228`、`CVE-2025-55182`），故合计为「检测入口数」而非去重后的唯一 CVE 数。
+> 数字口径：子检测器规则按各文件 `New*CVEDetector` 中 `cveID:` 条目计数；注册表规则按 `globalCVERuleRegistry.Register(&CVERule{` 计数。同一 CVE 编号可能在两种载体中重复（如 `CVE-2021-44228`、`CVE-2025-55182`），故合计为「检测入口数」而非去重后的唯一 CVE 数。通用注册表规则中 `CVE-2024-4358`、`CVE-2024-1800` 两条位于 `telerik.go`。
 
 **章节来源**
 - [detector.go:1793-1863](file://internal/waf/cve/detector.go#L1793-L1863)
 - [general.go:817-851](file://internal/waf/cve/general.go#L817-L851)
+- [telerik.go:1-190](file://internal/waf/cve/telerik.go)
 - [java.go:133-198](file://internal/waf/cve/java.go#L133-L198)
 - [php.go:128-193](file://internal/waf/cve/php.go#L128-L193)
 - [node.go:212-297](file://internal/waf/cve/node.go#L212-L297)

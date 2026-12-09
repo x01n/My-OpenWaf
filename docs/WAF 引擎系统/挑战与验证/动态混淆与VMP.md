@@ -461,7 +461,7 @@ func ObserveScriptFault(executor any, script *Script, stage string, err error)
 
 | 参数 | 类型 | 默认值 | 必填 | 说明 | 证据位置 |
 |------|------|--------|:----:|------|----------|
-| `PoolSize` | int | 4 | 否 | 每槽独占一条锁定 OS 线程 | [types.go:36-37](file://internal/waf/jsplugin/types.go#L36-L37)、[quickjs_cgo.go:301-311](file://internal/waf/jsplugin/quickjs_cgo.go#L301-L311) |
+| `PoolSize` | int | 16（`DefaultPoolSize`） | 否 | 槽数；每槽独占一条锁定 OS 线程，通道另缓冲 1 个请求，稳态约 32 个在途脚本调用。未设置（0）取默认值，负值报错，无上限校验 | [types.go:61-70](file://internal/waf/jsplugin/types.go#L61-L70)、[types.go:399-404](file://internal/waf/jsplugin/types.go#L399-L404)、[quickjs_cgo.go:243](file://internal/waf/jsplugin/quickjs_cgo.go#L243) |
 | `CompiledCacheSize` | int | 256 | 否 | 每槽 LRU 编译缓存上限 | [types.go:38-39](file://internal/waf/jsplugin/types.go#L38-L39) |
 | `MemoryLimit` / `StackLimit` | uint64 | 8 MiB / 512 KiB | 否 | QuickJS 堆与栈上限 | [types.go:40-43](file://internal/waf/jsplugin/types.go#L40-L43) |
 | `Timeout` / `ValidationTimeout` | Duration | 10ms / 1s | 否 | 执行挂钟与编译校验挂钟相互独立 | [types.go:44-47](file://internal/waf/jsplugin/types.go#L44-L47) |

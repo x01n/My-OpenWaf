@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -748,6 +749,14 @@ func normalizeWithDecodeTarget(raw string, queryPlusAsSpace bool) string {
 	const maxTotalBytes = 32768
 	const maxDepth = 3
 
+	// 路径目标（以 '/' 开头）必须保持锚定语义：路径类规则大量以 `$` 结尾，
+	// 追加二进制解码结果会让真实探测整体失配（/Config/.env 的 "/Config/"
+	// 被解成 "\xfc*'~(?"，归一化串变成 "/config/.env <垃圾>"，
+	// owasp:path_traversal:031 因此漏检；全量黑侧 304 条目标串存在同类污染）。
+	// query/body 目标保留宽松语义：URL-safe base64 的引导字节（-/_）解码后
+	// 首字节必然 ≥0xF8，那条恢复链路依赖把非可打印结果也并入。
+	strictPathText := len(s) > 0 && s[0] == '/'
+
 	// acc 累积「归一化串 + 各层解码结果」。仅在首个 base64 token 真正解出内容时
 	// 才从 normBufPool 取缓冲，避免绝大多数无解码结果的请求付出取还成本。
 	var accPtr *[]byte
@@ -756,6 +765,21 @@ func normalizeWithDecodeTarget(raw string, queryPlusAsSpace bool) string {
 	found := false
 	totalBytes := 0
 	attemptsRemaining := 2 * ((len(raw) + len(s) + len(urlDecoded) + len(jsDecoded) + maxTotalBytes + 7) / 8)
+
+	// ensureAcc 在首个「可并入文本串」的解码结果出现时才取池化缓冲，
+	// 避免绝大多数无解码结果的请求付出取还成本。
+	ensureAcc := func() {
+		if found {
+			return
+		}
+		accPtr = getNormBuf()
+		acc = *accPtr
+		if cap(acc) < len(s)+256 {
+			acc = make([]byte, 0, len(s)+256)
+		}
+		acc = append(acc[:0], s...)
+		found = true
+	}
 
 	var decodeSource func(src string, depth int) bool
 	decodeSource = func(src string, depth int) bool {
@@ -790,18 +814,17 @@ func normalizeWithDecodeTarget(raw string, queryPlusAsSpace bool) string {
 				decoded = decoded[:remaining]
 			}
 			totalBytes += len(decoded)
-			if !found {
-				accPtr = getNormBuf()
-				acc = *accPtr
-				if cap(acc) < len(s)+256 {
-					acc = make([]byte, 0, len(s)+256)
-				}
-				acc = append(acc[:0], s...)
-				found = true
-			}
+			// 只有可被文本正则匹配的解码结果才并入主串。base64 解码可能
+			// 产出二进制（如路径片段 "/Config/" 解出 "\xfc*'~(?"），拼到
+			// 主串尾部会让以 `$` 锚定的规则整体失配：实测 /Config/.env 的
+			// 归一化串变成 "/config/.env <垃圾>"，path_traversal:031 因此
+			// 漏检，全量黑侧 304 条目标串存在同类污染。
 			normalizedDecoded := normalize(decoded)
-			acc = append(acc, ' ')
-			acc = append(acc, normalizedDecoded...)
+			if !strictPathText || isPrintableDecodedText(normalizedDecoded) {
+				ensureAcc()
+				acc = append(acc, ' ')
+				acc = append(acc, normalizedDecoded...)
+			}
 
 			nextJS := ""
 			nextNormalizedJS := ""
@@ -809,8 +832,11 @@ func normalizeWithDecodeTarget(raw string, queryPlusAsSpace bool) string {
 				nextJS = decodeJSEscapesPooled(decoded)
 				if nextJS != decoded {
 					nextNormalizedJS = normalize(nextJS)
-					acc = append(acc, ' ')
-					acc = append(acc, nextNormalizedJS...)
+					if !strictPathText || isPrintableDecodedText(nextNormalizedJS) {
+						ensureAcc()
+						acc = append(acc, ' ')
+						acc = append(acc, nextNormalizedJS...)
+					}
 				} else {
 					nextJS = ""
 				}
@@ -937,21 +963,27 @@ func nextDecodedXSSHit(raw string, queryPlusAsSpace bool, threshold int) (OWASPH
 		return foundHit, foundTarget, found
 	}
 
-	sources := []string{raw}
+	/**
+	 * 源最多为原文、URL 解码和 JS 解码三项；固定数组避免切片遍历时提升到堆。
+	 */
+	sources := [3]string{raw}
+	sourceCount := 1
 	urlDecoded := raw
 	if strings.Contains(raw, "%") || queryPlusAsSpace && strings.Contains(raw, "+") {
 		if decoded, err := unescapeURLComponent(raw, queryPlusAsSpace); err == nil && decoded != raw {
 			urlDecoded = decoded
-			sources = append(sources, decoded)
+			sources[sourceCount] = decoded
+			sourceCount++
 		}
 	}
 	if strings.Contains(urlDecoded, "\\") {
 		if decoded := decodeJSEscapesPooled(urlDecoded); decoded != urlDecoded {
-			sources = append(sources, decoded)
+			sources[sourceCount] = decoded
+			sourceCount++
 		}
 	}
-	for _, source := range sources {
-		if hit, target, ok := scanSource(source, 1); ok {
+	for i := 0; i < sourceCount; i++ {
+		if hit, target, ok := scanSource(sources[i], 1); ok {
 			return hit, target, true
 		}
 	}
@@ -1285,6 +1317,32 @@ var (
 	// >（U+003E）的 overlong UTF-8 编码。
 	reOverlongGT = regexp.MustCompile(`(?i)(%c0%be|%e0%80%be|%f0%80%80%be)`)
 )
+
+// isPrintableDecodedText 判断 base64 解码结果是否可以并入归一化文本串。
+//
+// 规则表全部是文本正则，二进制解码结果永远无法被匹配；把它拼到主串尾部
+// 反而会让以 `$` 锚定的规则整体失配。允许制表符与换行：多行载荷（CRLF
+// 注入、HTML 片段）需要它们才能被规则的空白语义覆盖。
+//
+// @param s 归一化后的解码结果。
+// @return 合法 UTF-8 且不含控制字符时返回 true。
+func isPrintableDecodedText(s string) bool {
+	if s == "" {
+		return false
+	}
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == '\t' || r == '\n' || r == '\r' {
+			continue
+		}
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
 
 func decodeBase64IfSuspicious(s string) string {
 	if len(s) < 8 {

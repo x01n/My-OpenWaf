@@ -360,7 +360,10 @@ func firstOWASPHitWithThresholds(thresholds CompiledThresholds, path, query stri
 		}
 		snippetRaw, snippetNorm, snippetDecoded = raw, normalized, raw
 		// 同一目标的族指示器与规则门控共享一次统合扫描结果。
-		gate := scanGateOf(normalized)
+		// 证据结构在调用方栈上构建：本目标扫描结束后即丢弃，检测器只读
+		// 不持有（编译器已证明不逃逸），因此每目标可省一次 144B 堆分配。
+		var gateBuf scanGate
+		gate := buildScanGateOnStack(&gateBuf, normalized)
 
 		// 不透明编码攻击体的检测只作用于请求体目标。
 		// 并入主循环，避免重复计算 normalizeWithDecode。
@@ -747,7 +750,19 @@ func CheckRawMultipartFilenames(body []byte) (OWASPHit, bool) {
 
 var reContentDispositionFilename = regexp.MustCompile(`(?i)content-disposition:[^\n]*filename="([^"]+)"`)
 
+// multipartFilenameNeedle 是 reContentDispositionFilename 的必要条件字面量
+// （该正则的捕获组要求匹配文本中出现 `filename="`，正则整体大小写不敏感）。
+// 它必须保持小写：containsASCIIFoldBytes 的第二个参数按小写字面量比较。
+const multipartFilenameNeedle = `filename="`
+
 func checkRawMultipartFilenames(body []byte) (OWASPHit, bool) {
+	// needle 必要性门：multipart 只提交普通字段时请求体不含 `filename="`，
+	// 上述正则会为每个 `content-disposition:` 出现位置做 `[^\n]*` 回溯，
+	// 实测 1.5KB 请求体零命中扫描约 40µs，而此处线性预检约 1µs。needle 是
+	// 正则命中的必要条件，因此本门只跳过不可能命中的请求体，不改变命中集合。
+	if !containsASCIIFoldBytes(body, multipartFilenameNeedle) {
+		return OWASPHit{}, false
+	}
 	matches := reContentDispositionFilename.FindAllSubmatch(body, 10)
 	for _, m := range matches {
 		filename := string(m[1])
@@ -848,12 +863,12 @@ func hasAbsoluteFormRequestTarget(path string) bool {
 	rest := path[2:]
 	const markHTTP = "ttp://"
 	const markHTTPS = "ttps://"
-	if len(rest) >= len(markHTTPS) && foldHasPrefix(rest, markHTTPS) {
+	if len(rest) > len(markHTTPS) && foldHasPrefix(rest, markHTTPS) {
 		// scheme:// 后紧跟 ':'（如 /https://:@host）是 origin-form 路径的字面
 		// 形态（空 userinfo 的 URL 字面量），不是 absolute-form 的改写残迹。
 		return rest[len(markHTTPS)] != ':'
 	}
-	return len(rest) >= len(markHTTP) && foldHasPrefix(rest, markHTTP) &&
+	return len(rest) > len(markHTTP) && foldHasPrefix(rest, markHTTP) &&
 		rest[len(markHTTP)] != ':'
 }
 
@@ -954,6 +969,14 @@ func checkDangerousPath(path string) (OWASPHit, bool) {
 	if containsASCIIFold(path, "/service/extdirect") {
 		return OWASPHit{Category: CatCmdInject, RuleID: "owasp:path:017", Score: 5,
 			Desc: "ExtDirect 远程代码执行端点"}, true
+	}
+	// Nexus IQ Server 匿名方法调用端点：/api/v1/method.callAnon/<action>。
+	// 匿名方法只应承载只读查询，攻击者用它触发 sendForgotPasswordEmail
+	// 一类敏感动作（账号接管的前置步骤）。正常业务不会把 callAnon 放在
+	// 路径段里。全量语料黑 17 / 白 0。
+	if containsASCIIFold(path, "/method.callanon/") {
+		return OWASPHit{Category: CatCmdInject, RuleID: "owasp:path:020", Score: 6,
+			Desc: "匿名方法调用端点探测"}, true
 	}
 	return OWASPHit{}, false
 }
@@ -1267,118 +1290,7 @@ func hasCleanBrowserTokenAt(s string, i int, first byte) bool {
 }
 
 func hasCleanHeaderDangerousNeedleAt(s string, i int, first byte) bool {
-	switch first {
-	case '.':
-		return hasASCIIFoldAt(s, i, "../") ||
-			hasASCIIFoldAt(s, i, "..\\") ||
-			hasASCIIFoldAt(s, i, ".nip.io") ||
-			hasASCIIFoldAt(s, i, ".xip.io") ||
-			hasASCIIFoldAt(s, i, ".sslip.io")
-	case '/':
-		return hasASCIIFoldAt(s, i, "/bin/") || hasASCIIFoldAt(s, i, "/proc/")
-	case ':':
-		return hasASCIIFoldAt(s, i, "://") ||
-			hasASCIIFoldAt(s, i, "::ffff:") ||
-			hasASCIIFoldAt(s, i, "::1")
-	case ')':
-		return hasASCIIFoldAt(s, i, ")(")
-	case '@':
-		return hasASCIIFoldAt(s, i, "@java.")
-	case '_':
-		return hasASCIIFoldAt(s, i, "__schema") || hasASCIIFoldAt(s, i, "__type")
-	case '0':
-		return hasASCIIFoldAt(s, i, "0x7f")
-	case '1':
-		return hasASCIIFoldAt(s, i, "169.254.169.254") ||
-			hasASCIIFoldAt(s, i, "100.100.100.200") ||
-			hasASCIIFoldAt(s, i, "127.0.")
-	case 'a':
-		return hasASCIIFoldAt(s, i, "alter") ||
-			hasASCIIFoldAt(s, i, "and1=1") ||
-			hasASCIIFoldAt(s, i, "alert(") ||
-			hasASCIIFoldAt(s, i, "assert(") ||
-			hasASCIIFoldAt(s, i, "aced0005")
-	case 'b':
-		return hasASCIIFoldAt(s, i, "benchmark") || hasASCIIFoldAt(s, i, "boot.ini")
-	case 'c':
-		return hasASCIIFoldAt(s, i, "concat(") ||
-			hasASCIIFoldAt(s, i, "char(") ||
-			hasASCIIFoldAt(s, i, "chr(") ||
-			hasASCIIFoldAt(s, i, "constructor.constructor") ||
-			hasASCIIFoldAt(s, i, "confirm(") ||
-			hasASCIIFoldAt(s, i, "cmd.exe") ||
-			hasASCIIFoldAt(s, i, "curl ")
-	case 'd':
-		return hasASCIIFoldAt(s, i, "delete") ||
-			hasASCIIFoldAt(s, i, "drop") ||
-			hasASCIIFoldAt(s, i, "dumpfile") ||
-			hasASCIIFoldAt(s, i, "data:text/html") ||
-			hasASCIIFoldAt(s, i, "document.")
-	case 'e':
-		return hasASCIIFoldAt(s, i, "extractvalue") ||
-			hasASCIIFoldAt(s, i, "eval(") ||
-			hasASCIIFoldAt(s, i, "exec(") ||
-			hasASCIIFoldAt(s, i, "etc/")
-	case 'f':
-		return hasASCIIFoldAt(s, i, "fetch(") || hasASCIIFoldAt(s, i, "fromcharcode")
-	case 'g':
-		return hasASCIIFoldAt(s, i, "group_concat") ||
-			hasASCIIFoldAt(s, i, "group by") ||
-			hasASCIIFoldAt(s, i, "getclass") ||
-			hasASCIIFoldAt(s, i, "getruntime")
-	case 'i':
-		return hasASCIIFoldAt(s, i, "insert") ||
-			hasASCIIFoldAt(s, i, "information_schema") ||
-			hasASCIIFoldAt(s, i, "innerhtml")
-	case 'j':
-		return hasASCIIFoldAt(s, i, "jndi:") || hasASCIIFoldAt(s, i, "javascript:")
-	case 'l':
-		return hasASCIIFoldAt(s, i, "localhost")
-	case 'm':
-		return hasASCIIFoldAt(s, i, "metadata.google") || hasASCIIFoldAt(s, i, "meta-inf")
-	case 'n':
-		return hasASCIIFoldAt(s, i, "new java.")
-	case 'o':
-		return hasASCIIFoldAt(s, i, "outfile") ||
-			hasASCIIFoldAt(s, i, "or1=1") ||
-			hasASCIIFoldAt(s, i, "order by") ||
-			hasASCIIFoldAt(s, i, "onload") ||
-			hasASCIIFoldAt(s, i, "onerror") ||
-			hasASCIIFoldAt(s, i, "onclick") ||
-			hasASCIIFoldAt(s, i, "objectclass") ||
-			hasASCIIFoldAt(s, i, "objectinputstream")
-	case 'p':
-		return hasASCIIFoldAt(s, i, "prompt(") || hasASCIIFoldAt(s, i, "powershell.exe")
-	case 'r':
-		return hasASCIIFoldAt(s, i, "runtime.getruntime") || hasASCIIFoldAt(s, i, "ro0ab")
-	case 's':
-		return hasASCIIFoldAt(s, i, "select") ||
-			hasASCIIFoldAt(s, i, "sleep") ||
-			hasASCIIFoldAt(s, i, "substr(") ||
-			hasASCIIFoldAt(s, i, "substring(") ||
-			hasASCIIFoldAt(s, i, "system(") ||
-			hasASCIIFoldAt(s, i, "shell_exec")
-	case 't':
-		return hasASCIIFoldAt(s, i, "truncate")
-	case 'u':
-		return hasASCIIFoldAt(s, i, "union") ||
-			hasASCIIFoldAt(s, i, "update") ||
-			hasASCIIFoldAt(s, i, "updatexml") ||
-			hasASCIIFoldAt(s, i, "unix:")
-	case 'v':
-		return hasASCIIFoldAt(s, i, "vbscript:")
-	case 'w':
-		return hasASCIIFoldAt(s, i, "waitfor") ||
-			hasASCIIFoldAt(s, i, "window.") ||
-			hasASCIIFoldAt(s, i, "whoami") ||
-			hasASCIIFoldAt(s, i, "wget ") ||
-			hasASCIIFoldAt(s, i, "web-inf") ||
-			hasASCIIFoldAt(s, i, "win.ini")
-	case 'y':
-		return hasASCIIFoldAt(s, i, "ysoserial")
-	default:
-		return false
-	}
+	return cleanHeaderDangerousNeedles.matchAt(s, i, first)
 }
 
 func isAcceptMediaList(s string) bool {
@@ -1481,6 +1393,44 @@ func equalASCIIFold(s, lower string) bool {
 }
 
 func containsASCIIFold(s, lower string) bool {
+	n := len(lower)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := lowerASCIIByte(lower[0])
+	last := len(s) - n
+	for i := 0; i <= last; i++ {
+		if lowerASCIIByte(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if lowerASCIIByte(s[i+j]) != lower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+/**
+ * containsASCIIFoldBytes 是 containsASCIIFold 的字节切片版本。
+ *
+ * 用途与语义与字符串版本逐字节一致，单独实现是为了让调用方直接传入
+ * []byte 时不必支付 []byte→string 的整串拷贝。
+ *
+ * @param s     待扫描的字节序列。
+ * @param lower 已小写的字面量（调用方负责保证小写）。
+ * @return 序列中是否出现该字面量（ASCII 大小写不敏感）。
+ */
+func containsASCIIFoldBytes(s []byte, lower string) bool {
 	n := len(lower)
 	if n == 0 {
 		return true

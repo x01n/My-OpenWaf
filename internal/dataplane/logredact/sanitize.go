@@ -215,78 +215,84 @@ func SanitizeLogText(value string) string {
 	return sensitiveLogValuePattern.ReplaceAllString(value, `${1}${2}[redacted]`)
 }
 
-var sensitiveLogHintFirstFold = func() (m [256]bool) {
-	for _, h := range SensitiveLogValueHints {
-		if h == "" {
-			continue
-		}
-		c := h[0]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		m[c] = true
+/**
+ * SanitizeHeadersJSON 对已序列化的头部 JSON 做脱敏，同时保持 JSON 形状合法。
+ *
+ * 头部 JSON 由 requestHeadersJSON/responseHeadersJSON 生成，敏感键在构造时
+ * 已经整值遮蔽。若随后再用 SanitizeLogText 对整串 JSON 做文本级替换，正则
+ * 的第二个捕获组会把 JSON 引号一并吞掉，产出非法 JSON（实测
+ * `"Authorization":[redacted]"[redacted]"]`），前端 JSON.parse 直接失败，
+ * 访问日志的头部面板整块不可用。因此这里优先按结构脱敏：敏感键整值替换、
+ * 普通值逐项文本脱敏；仅当输入不是合法 JSON 时才退回文本级脱敏，保证任意
+ * 历史或插件写入的脏数据仍被处理。
+ *
+ * @param raw 序列化后的头部 JSON，或任意待脱敏文本。
+ * @return 脱敏后的合法 JSON；非 JSON 输入返回文本脱敏结果。
+ */
+func SanitizeHeadersJSON(raw string) string {
+	if !ContainsSensitiveLogHintFold(raw) {
+		return raw
 	}
-	return m
-}()
-
-// sensitiveLogHintByFirstFold 按「首字节的折叠小写值」把提示词分组。
-//
-// 原实现对每个可能的首字节位置遍历全部提示词做长度检查与首字节比较，
-// 单值 20 次内层迭代。分组后内层只处理首字节同组的 1-3 个提示词，
-// 判定条件与逐词顺序均不变（同组内保持原表顺序），逐字节等价。
-var sensitiveLogHintByFirstFold = func() (m [256][]string) {
-	for _, h := range SensitiveLogValueHints {
-		if h == "" {
-			continue
-		}
-		c := h[0]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		m[c] = append(m[c], h)
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return SanitizeLogText(raw)
 	}
-	return m
-}()
-
-func ContainsSensitiveLogHintFold(value string) bool {
-	if value == "" {
-		return false
+	data, err := json.Marshal(sanitizeHeadersValue(value))
+	if err != nil {
+		return SanitizeLogText(raw)
 	}
-	l := len(value)
-	for i := 0; i < l; i++ {
-		f := value[i]
-		if 'A' <= f && f <= 'Z' {
-			f += 'a' - 'A'
-		}
-		group := sensitiveLogHintByFirstFold[f]
-		if len(group) == 0 {
-			continue
-		}
-		for _, hint := range group {
-			hl := len(hint)
-			if i+hl > l {
-				continue
-			}
-			if asciiFoldPrefix(value[i:i+hl], hint) {
-				return true
-			}
-		}
-	}
-	return false
+	return string(data)
 }
 
-// asciiFoldPrefix 判断 s 是否与 lower 前缀（全小写）ASCII 大小写无关相等。
-func asciiFoldPrefix(s, lower string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if 'A' <= b && b <= 'Z' {
-			b += 'a' - 'A'
+// sanitizeHeadersValue 按头部 JSON 的形状脱敏：敏感键整值遮蔽但保留数组容器。
+//
+// 不能复用 sanitizeJSONValue：它把敏感键直接替换成字符串，会把
+// `"Authorization":["..."]` 变成 `"Authorization":"[redacted]"`，
+// 与前端 Record<string, string[]> 契约不符。
+func sanitizeHeadersValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			if isSensitiveLogKey(key) {
+				out[key] = redactPreservingShape(item)
+				continue
+			}
+			out[key] = sanitizeHeadersValue(item)
 		}
-		if b != lower[i] {
-			return false
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = sanitizeHeadersValue(item)
 		}
+		return out
+	case string:
+		return SanitizeLogText(v)
+	default:
+		return value
 	}
-	return true
+}
+
+// redactPreservingShape 把值替换为 [redacted]，同时保留数组/对象容器形状，
+// 保证脱敏前后同一字段的 JSON 类型不变。
+func redactPreservingShape(value any) any {
+	switch v := value.(type) {
+	case []any:
+		out := make([]any, len(v))
+		for i := range out {
+			out[i] = "[redacted]"
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key := range v {
+			out[key] = "[redacted]"
+		}
+		return out
+	default:
+		return "[redacted]"
+	}
 }
 
 func TruncateLogValue(value string, limit int) string {
@@ -311,15 +317,11 @@ func isSensitiveLogKey(key string) bool {
  * IsSensitiveLogKeyLowered 与 isSensitiveLogKey 相同，但要求入参已是小写。
  *
  * 调用方通常已为别处算过一次小写形式，再在函数内重复转换是白做一遍 O(n) 扫描。
+ * 判定走 asciiFoldNeedleSet 的两级预筛，避免逐词 strings.Contains 的重复扫描。
  *
  * @param lower 已转为小写的 header 名。
  * @return 属于敏感项则为 true。
  */
 func IsSensitiveLogKeyLowered(lower string) bool {
-	for _, part := range sensitiveLogKeyParts {
-		if strings.Contains(lower, part) {
-			return true
-		}
-	}
-	return false
+	return sensitiveLogKeyPartSet.Contains(lower)
 }

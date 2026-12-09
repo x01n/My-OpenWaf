@@ -56,6 +56,76 @@ type identityResponseEntity struct {
 	ImageVariant   bool
 	VaryAccept     bool
 	ScriptNonces   []string
+	// Blocked 报告响应阶段脚本已给出阻断裁决。
+	//
+	// 阻断与普通改写必须分开表达：脚本可能把响应体改写成与上游逐字相同的
+	// 内容（例如用内置错误页覆盖同码错误页），此时按 body 比较会判定「未
+	// 改变」而跳过写入，阻断就静默失效了。该标记强制走改写路径。
+	Blocked bool
+	// BlockStatusCode 是阻断后的最终状态码；0 表示沿用当前状态码。
+	BlockStatusCode int
+	// BlockedBy 是做出阻断裁决的脚本名，仅用于诊断与日志。
+	BlockedBy string
+	// BlockDrop 报告阻断方式为 drop（空响应体）而非 intercept（错误页）。
+	//
+	// 数据面对「4xx/5xx + 空响应体」有内置错误页兜底，若不区分两者，
+	// drop 的空体就会被兜底渲染成错误页，丢掉脚本的 drop 语义。
+	BlockDrop bool
+	// BlockChallenge 报告阻断方式为 challenge 家族，值为规范化后的动作名
+	// （challenge / captcha_challenge / shield_challenge / chain_challenge）。
+	//
+	// 挑战页必须由持有挑战管理器的数据面渲染：proxy 只能回传类型，不能
+	// 生成通用状态码页顶替，否则会破坏「按动作渲染具体挑战类型」的契约。
+	BlockChallenge string
+}
+
+/**
+ * ResponseBlockReport 描述响应阶段脚本对上游响应的阻断裁决。
+ *
+ * 响应改写发生在代理层，而访问日志与安全事件由数据面记录。两者之间原本
+ * 没有通道：脚本阻断只体现为状态码与响应体变化，审计侧看到的仍是
+ * waf_action=none，导致「响应阶段脚本拦截」既无法统计也无法检索。该结构
+ * 通过请求上下文把裁决回传数据面，使阻断具备可审计性。
+ *
+ * @property Script 做出阻断裁决的脚本名；空串表示来自非脚本改写链路。
+ * @property Drop 报告阻断方式为 drop（空响应体），数据面不得为其渲染错误页。
+ * @property Challenge 承载 challenge 家族动作名；非空时数据面必须按该类型
+ * 渲染具体挑战页，而不是通用状态码页。
+ */
+type ResponseBlockReport struct {
+	Script    string
+	Drop      bool
+	Challenge string
+}
+
+// responseBlockReportKey 是响应阻断报告在 Hertz 请求上下文中的键。
+//
+// 该键只承载单次请求内的瞬时状态，不进入响应头，因此不会外泄给客户端。
+const responseBlockReportKey = "owaf.proxy.response_block"
+
+/**
+ * TakeResponseBlockReport 取走本次请求的响应阶段阻断报告。
+ *
+ * 读取后立即清除标记：访问日志与安全事件在同一次请求内可能被多处构造，
+ * 清除可保证阻断只被记录一次，不会因重复读取产生重复事件。
+ *
+ * @param c Hertz 请求上下文。
+ * @return 阻断报告与是否发生阻断。
+ */
+func TakeResponseBlockReport(c *app.RequestContext) (ResponseBlockReport, bool) {
+	if c == nil {
+		return ResponseBlockReport{}, false
+	}
+	v, ok := c.Get(responseBlockReportKey)
+	if !ok {
+		return ResponseBlockReport{}, false
+	}
+	c.Set(responseBlockReportKey, (*ResponseBlockReport)(nil))
+	report, _ := v.(*ResponseBlockReport)
+	if report == nil {
+		return ResponseBlockReport{}, false
+	}
+	return *report, true
 }
 
 type identityResponseTransformer interface {
@@ -68,14 +138,125 @@ func (fn identityResponseTransformerFunc) Transform(entity identityResponseEntit
 	return fn(entity)
 }
 
+/**
+ * 响应侧管道的阶段名。声明顺序即默认执行顺序。
+ *
+ * 名称参与顺序断言与故障诊断，不参与路由或配置匹配。三个脚本阶段的相对
+ * 顺序可由脚本的 order= / order! 指令重排（词汇表见
+ * internal/pluginenv.ResponsePhaseWhitelist）；dynamic_protection 与
+ * html_to_markdown 是表示转换，固定在管道两端，不参与重排。
+ */
+const (
+	responseStageDynamicProtection = "dynamic_protection"
+	responseStageJSPluginResponse  = "js_plugin_response"
+	responseStageLuaPost           = "lua_post"
+	responseStageLuaResponse       = "lua_response"
+	responseStageHTMLToMarkdown    = "html_to_markdown"
+)
+
+/**
+ * responseStage 是响应管道中的一个阶段。
+ *
+ * transform 为 nil 表示该阶段在本次请求中不生效（未配置、协商未命中或被
+ * 前置闸门关闭），执行时直接跳过。
+ */
+type responseStage struct {
+	name      string
+	transform identityResponseTransformer
+}
+
+/**
+ * responsePipeline 按声明顺序执行响应阶段。
+ *
+ * 阻断短路集中在这里：任一阶段给出阻断裁决后，后续阶段不再执行。阻断是
+ * 终局，已定稿的响应不应再被脚本或表示转换改写。
+ */
+type responsePipeline []responseStage
+
+/**
+ * Transform 依次执行生效阶段，满足 identityResponseTransformer 契约。
+ *
+ * 错误立即向上返回；阻断裁决立即返回实体并停止后续阶段。两步的先后顺序
+ * 不能交换：出错时实体内容不可信，不能再用 Blocked 判断短路。
+ *
+ * @param entity 待变换的响应实体。
+ * @return 变换后的实体与错误。
+ */
+func (p responsePipeline) Transform(entity identityResponseEntity) (identityResponseEntity, error) {
+	for _, stage := range p {
+		if stage.transform == nil {
+			continue
+		}
+		next, err := stage.transform.Transform(entity)
+		entity = next
+		if err != nil {
+			return entity, err
+		}
+		if entity.Blocked {
+			return entity, nil
+		}
+	}
+	return entity, nil
+}
+
+/**
+ * live 返回生效阶段，按执行顺序排列。
+ *
+ * 未生效阶段（transform 为 nil）不出现在结果中；全空时返回长度为 0 的切片。
+ *
+ * @return 生效阶段切片。
+ */
+func (p responsePipeline) live() []responseStage {
+	live := make([]responseStage, 0, len(p))
+	for _, stage := range p {
+		if stage.transform != nil {
+			live = append(live, stage)
+		}
+	}
+	return live
+}
+
+/**
+ * buildResponsePipeline 按固定顺序组装响应管道。
+ *
+ * 顺序与取舍：
+ *   - dynamic_protection 处理动态混淆、图像转换与 browser sign，产物不再是
+ *     客户端请求的源表示，因此图像转换必须先于混淆拿到上游原图；
+ *   - js_plugin_response、lua_post、lua_response 是响应侧脚本，必须看到脚本
+ *     改写前的真实上游响应，且响应侧阻断不能被表示协商绕过；
+ *   - html_to_markdown 是对外表示转换，排在所有安全裁决之后。
+ *
+ * Markdown 协商命中时调用方不构造 dynamic_protection（两者互斥，见
+ * responseEntityTransformerForSiteAndClientWithContext），该槽位因此为 nil
+ * 并在运行时跳过，实际顺序退化为「脚本链 → Markdown」。
+ *
+ * @param dynT 动态保护变换器，可为 nil。
+ * @param jsT response 阶段 JS 插件变换器，可为 nil。
+ * @param luaRewrite Lua post 响应改写变换器，可为 nil。
+ * @param luaStage Lua response 阶段变换器，可为 nil。
+ * @param mdT HTML → Markdown 变换器，可为 nil。
+ * @param order 脚本声明的响应阶段顺序；空表示默认顺序。
+ * @return 组装后的管道。
+ */
+func buildResponsePipeline(dynT, jsT, luaRewrite, luaStage, mdT identityResponseTransformer, order []string) responsePipeline {
+	pipeline := responsePipeline{
+		{name: responseStageDynamicProtection, transform: dynT},
+		{name: responseStageJSPluginResponse, transform: jsT},
+		{name: responseStageLuaPost, transform: luaRewrite},
+		{name: responseStageLuaResponse, transform: luaStage},
+		{name: responseStageHTMLToMarkdown, transform: mdT},
+	}
+	reorderResponseScriptStages(pipeline, order)
+	return pipeline
+}
+
 // responseEntityTransformerForSiteAndClient 在动态保护之外并入 response
 // 阶段 JS 插件与 Lua post 脚本的响应改写；jsPluginResponseTransformerFor
 // 内部直接从 hertz 请求上下文读取执行器与脚本，因此即便 rt 无任何动态能力
 // 也能仅返回 JS 变换器。
 //
-// HTML → Markdown 协商命中时短路整条链：Markdown 是客户端显式请求的表示
-// 形式，优先级高于服务端可选的混淆策略，且其输出不携带脚本、不是 HTML，
-// 后续各阶段对它都无的放矢。
+// HTML → Markdown 协商命中时跳过动态混淆与水印，但响应脚本仍然执行，
+// 阶段顺序与阻断短路见 buildResponsePipeline 与 responsePipeline.Transform。
 func responseEntityTransformerForSiteAndClient(rt snapshot.SiteRuntime, c *app.RequestContext, clientIP net.IP) identityResponseTransformer {
 	return responseEntityTransformerForSiteAndClientWithContext(context.Background(), rt, c, clientIP)
 }
@@ -83,6 +264,17 @@ func responseEntityTransformerForSiteAndClient(rt snapshot.SiteRuntime, c *app.R
 /**
  * responseEntityTransformerForSiteAndClientWithContext 与前者相同，但显式接收
  * 请求上下文，供图像转换的墙钟预算继承调用方的取消信号。
+ *
+ * 组装委托给 buildResponsePipeline（阶段名单一来源），阻断短路由
+ * responsePipeline.Transform 统一执行；本函数只负责正确构造各阶段并维护
+ * 「Markdown 协商命中时动态保护互斥让位」的取舍。
+ *
+ * Markdown 命中时跳过动态混淆与图像水印，是因为它们的产物不再是客户端
+ * 请求的源表示（密文/重编码图片），再交给 Markdown 转换只会得到垃圾。
+ * 但 JS/Lua 响应脚本必须先执行：
+ *   - 脚本面向 HTML 形态判断与改写，先转换会让脚本看到 Markdown 而失配；
+ *   - 响应侧阻断是安全裁决，不能被「客户端请求 Markdown」这个表示协商绕过。
+ * 任一脚本给出阻断裁决时立即短路，不再执行 Markdown 转换。
  *
  * @param ctx 请求上下文；图像转换的超时从它派生。
  * @param rt 站点运行时。
@@ -94,29 +286,27 @@ func responseEntityTransformerForSiteAndClientWithContext(ctx context.Context, r
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// HTML → Markdown 协商优先于一切响应改写：客户端显式要 Markdown 时，
-	// 动态混淆产出的是密文、脚本改写面向的是 HTML 形态，两者都无意义。
-	// 该分支短路整条链，命中即返回。
-	if mdT := htmlToMarkdownTransformerFor(c, rt); mdT != nil {
-		return mdT
-	}
+	mdT := htmlToMarkdownTransformerFor(c, rt)
 	jsT := jsPluginResponseTransformerFor(c, rt)
 	luaRewrite := luaResponseRewriteTransformer(c, rt.Site.ID)
-	if t := responseEntityTransformerForSiteWithClient(rt, clientIP, ctx); t != nil {
-		return identityResponseTransformerFunc(func(entity identityResponseEntity) (identityResponseEntity, error) {
-			entity, err := t.Transform(entity)
-			if err != nil {
-				return entity, err
-			}
-			return applyLuaResponseRewriteStage(c, rt.Site.ID, luaRewrite, jsT, entity)
-		})
+	luaStage := luaResponseStageTransformerFor(c, rt)
+	// Markdown 协商命中与动态保护互斥：混淆/水印的产物不再是客户端请求的
+	// 源表示，交给 Markdown 转换只会得到垃圾，因此不构造该阶段。
+	var dynT identityResponseTransformer
+	if mdT == nil {
+		dynT = responseEntityTransformerForSiteWithClient(rt, clientIP, ctx)
 	}
-	if jsT == nil && luaRewrite == nil {
+	pipeline := buildResponsePipeline(dynT, jsT, luaRewrite, luaStage, mdT, responsePhaseOrderFor(c))
+	live := pipeline.live()
+	switch len(live) {
+	case 0:
 		return nil
+	case 1:
+		// 单阶段无需管道包装：直接返回变换器本体，保留具体类型，也避免每次
+		// 响应多做一层接口间接。多阶段才需要管道统一执行阻断短路。
+		return live[0].transform
 	}
-	return identityResponseTransformerFunc(func(entity identityResponseEntity) (identityResponseEntity, error) {
-		return applyLuaResponseRewriteStage(c, rt.Site.ID, luaRewrite, jsT, entity)
-	})
+	return pipeline
 }
 
 // luaResponseRewriteTransformer 报告该请求是否存在 Lua post 响应改写。
@@ -130,34 +320,6 @@ func luaResponseRewriteTransformer(c *app.RequestContext, siteID uint) identityR
 	return identityResponseTransformerFunc(func(entity identityResponseEntity) (identityResponseEntity, error) {
 		return transformLuaResponseRewrites(c, siteID, entity), nil
 	})
-}
-
-// applyLuaResponseRewriteStage 组合 JS 变换与 Lua 改写。
-//
-// 顺序固定为 JS → Lua：Lua post 是策略链的最后一道，让它在自己算出的改写里
-// 看到 JS 脚本改写后的最终响应形态。两者都可能为 nil，任一存在都要生效。
-func applyLuaResponseRewriteStage(
-	c *app.RequestContext,
-	siteID uint,
-	luaRewrite identityResponseTransformer,
-	jsT identityResponseTransformer,
-	entity identityResponseEntity,
-) (identityResponseEntity, error) {
-	if jsT != nil {
-		next, err := jsT.Transform(entity)
-		if err != nil {
-			return next, err
-		}
-		entity = next
-	}
-	if luaRewrite != nil {
-		next, err := luaRewrite.Transform(entity)
-		if err != nil {
-			return next, err
-		}
-		entity = next
-	}
-	return entity, nil
 }
 
 func responseEntityTransformerForSiteWithClient(rt snapshot.SiteRuntime, clientIP net.IP, ctx context.Context) identityResponseTransformer {
@@ -179,6 +341,14 @@ func responseEntityTransformerForSiteWithClient(rt snapshot.SiteRuntime, clientI
 	siteID := rt.Site.ID
 	bind := rt.Bind
 	return identityResponseTransformerFunc(func(entity identityResponseEntity) (identityResponseEntity, error) {
+		// 动态混淆/水印/browser sign 只处理 200 成功响应：响应脚本放宽到任意
+		// 状态码后，错误页也会进入同一变换链，一旦被混淆成密文，浏览器与运维
+		// 都读不到上游给出的真实错误信息。脚本本身不在该变换器内，仍按任意
+		// 状态码执行。entity.Request 为 nil 时保持既有行为，供直接构造实体的
+		// 调用方使用。
+		if entity.Request != nil && currentResponseStatus(entity.Request) != http.StatusOK {
+			return entity, nil
+		}
 		body := entity.Body
 		// 图像转换必须排在动态防护之前：水印与格式转换都需要上游原图，
 		// 一旦先被 dynamic 处理过就不再是原图。
@@ -275,8 +445,32 @@ func isHTMLContentType(contentType string) bool {
 	return ct == "text/html" || ct == "application/xhtml+xml"
 }
 
-func shouldTransformIdentityResponse(c *app.RequestContext, statusCode int) bool {
-	if c == nil || statusCode != http.StatusOK {
+/**
+ * shouldRunResponseScripts 判断本次响应是否允许进入实体缓冲与响应脚本执行。
+ *
+ * 排除项都是「无法安全取得完整、可解释的响应实体」的硬约束，与上游状态码
+ * 无关：
+ *   - HEAD：协议上没有响应实体；
+ *   - Range / If-Range / Content-Range：只有部分实体，缓冲会破坏分片语义；
+ *   - Cache-Control: no-transform（请求或响应）：客户端/上游禁止代理转换实体；
+ *   - Content-Encoding 不受支持：无法解码出脚本可处理的明文；
+ *   - text/event-stream：逐块实时语义，缓冲会破坏实时性；
+ *   - 1xx / 204 / 304：协议上不允许响应体，与流式入口的提前返回保持一致。
+ *
+ * 状态码矩阵（不再要求 200）：
+ *   - 2xx：执行脚本；状态码、响应头、响应体改写全部生效。
+ *   - 3xx：执行脚本；脚本可以替换响应体，也可以显式改写为其它状态码。
+ *   - 4xx/5xx：执行脚本；intercept/drop/block 与普通改写全部生效。若上游
+ *     返回错误码即可跳过响应侧策略，攻击者只需让源站报错就能绕过阻断。
+ *   - 1xx/204/304：无响应实体，不执行脚本；这两类状态码在 ForwardHTTP
+ *     的入口已经提前返回，缓冲入口使用同一判定以保持两条路径语义一致。
+ *
+ * @param c Hertz 请求上下文。
+ * @param statusCode 上游响应状态码。
+ * @return 允许执行响应脚本与实体改写时返回 true。
+ */
+func shouldRunResponseScripts(c *app.RequestContext, statusCode int) bool {
+	if c == nil || responseStatusDisallowsBody(statusCode) {
 		return false
 	}
 	if requestCacheControlHasNoTransform(c.Request.Header.PeekAll("Cache-Control")) {
@@ -302,7 +496,7 @@ func shouldTransformIdentityResponse(c *app.RequestContext, statusCode int) bool
 }
 
 func transformIdentityResponseBody(c *app.RequestContext, statusCode int, body []byte, transformer identityResponseTransformer, clientIP net.IP) ([]byte, bool, error) {
-	if transformer == nil || !shouldTransformIdentityResponse(c, statusCode) {
+	if transformer == nil || !shouldRunResponseScripts(c, statusCode) {
 		return body, false, nil
 	}
 	entity, err := transformer.Transform(identityResponseEntity{
@@ -317,6 +511,24 @@ func transformIdentityResponseBody(c *app.RequestContext, statusCode int, body [
 	}
 	if entity.Body == nil {
 		entity.Body = []byte{}
+	}
+	// 阻断必须先于「body 未变化」判定：脚本可以用逐字相同的响应体完成阻断，
+	// 此时唯一可靠的信号是 Blocked 标记。
+	if entity.Blocked {
+		if entity.BlockStatusCode > 0 {
+			c.Response.SetStatusCode(entity.BlockStatusCode)
+		}
+		c.Response.Header.Set("Cache-Control", "no-store")
+		invalidateTransformedEntityHeaders(c)
+		applyResponseVariantHeaders(c, entity)
+		// 阻断裁决必须在改写返回前落到上下文：数据面只能看到最终响应，
+		// 没有这个标记就无法区分「上游原本就是 403」与「脚本改写成 403」。
+		c.Set(responseBlockReportKey, &ResponseBlockReport{
+			Script:    entity.BlockedBy,
+			Drop:      entity.BlockDrop,
+			Challenge: entity.BlockChallenge,
+		})
+		return entity.Body, true, nil
 	}
 	if bytes.Equal(entity.Body, body) && (entity.ContentType == "" || entity.ContentType == string(c.Response.Header.ContentType())) {
 		if entity.DynamicVariant {
@@ -521,9 +733,16 @@ func requestPath(c *app.RequestContext) string {
 }
 
 func upstreamRequestURL(c *app.RequestContext, base string) string {
-	path := c.Request.URI().PathOriginal()
-	if len(path) == 0 {
-		path = c.Path()
+	var path []byte
+	if forwardPath, ok := ForwardPath(c); ok {
+		// 站点路径转发规则命中：只替换发往上游的路径，查询串仍取自客户端
+		// 原始 URI（下方统一拼接），保证参数原样透传。
+		path = []byte(forwardPath)
+	} else {
+		path = c.Request.URI().PathOriginal()
+		if len(path) == 0 {
+			path = c.Path()
+		}
 	}
 	pathLen := len(path)
 	if pathLen == 0 {
@@ -619,7 +838,28 @@ func inboundProto(c *app.RequestContext) string {
 	return "http"
 }
 
-func buildUpstreamRequest(ctx context.Context, c *app.RequestContext, base string, clientIP net.IP, origHost string, preserveOriginalHost bool) (*http.Request, error) {
+/**
+ * resolveUpstreamHostOverride 解析站点级的出站 Host 覆盖值。
+ *
+ * 只有站点显式配置了 upstream_host（或预留的 UpstreamHostHeader）时才返回
+ * 非空值；未配置时返回空串，交由调用方保持「Host 取上游地址」的默认语义，
+ * 避免把客户端 Host 误当作覆盖值。
+ *
+ * @param rt 站点运行时。
+ * @return 需要覆盖的 Host；空串表示不覆盖。
+ */
+func resolveUpstreamHostOverride(rt snapshot.SiteRuntime) string {
+	if rt.Site.UpstreamHost == "" && rt.UpstreamHostHeader == "" {
+		return ""
+	}
+	resolved, err := snapshot.ResolveOutboundHost(rt, "", "")
+	if err != nil {
+		return ""
+	}
+	return resolved
+}
+
+func buildUpstreamRequest(ctx context.Context, c *app.RequestContext, base string, clientIP net.IP, origHost string, preserveOriginalHost bool, upstreamHost string) (*http.Request, error) {
 	full := upstreamRequestURL(c, base)
 
 	isStream := c.Request.IsBodyStream()
@@ -757,7 +997,7 @@ func buildUpstreamRequest(ctx context.Context, c *app.RequestContext, base strin
 		}
 	}
 
-	security.ApplyOutboundForwarding(req, clientIP, origHost, preserveOriginalHost, "", security.TrustedInboundForwardedProto(c))
+	security.ApplyOutboundForwarding(req, clientIP, origHost, preserveOriginalHost, upstreamHost, security.TrustedInboundForwardedProto(c))
 	sanitizeUpstreamHeaders(req.Header)
 	return req, nil
 }
@@ -1004,7 +1244,7 @@ func responseConnectionTokens(h http.Header) map[string]bool {
 // FetchHTTP 执行上游请求并返回缓冲响应。
 func fetchHTTPResponse(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRuntime, base string, clientIP net.IP, origHost string) (*http.Response, string, error) {
 	res := proxytransport.ResolveUpstreamBase(rt, base)
-	req, err := buildUpstreamRequest(ctx, c, res.Normalized, clientIP, origHost, rt.PreserveOriginalHost)
+	req, err := buildUpstreamRequest(ctx, c, res.Normalized, clientIP, origHost, rt.PreserveOriginalHost, resolveUpstreamHostOverride(rt))
 	if err != nil {
 		return nil, "", err
 	}
@@ -1204,6 +1444,22 @@ func ForwardCapturedResponseForSiteWithClientIP(ctx context.Context, c *app.Requ
 	if resp == nil || resp.remainingBody == nil {
 		ForwardBufferedResponseForSiteWithClientIP(c, resp, rt, clientIP)
 		return nil
+	}
+
+	// 响应体超过缓冲上限时无法在内存里施加身份变换，只能退化为原样流式
+	// 转发。与 ForwardHTTP 主路径同一处理：这条回退会连带跳过响应阶段脚本
+	// 与动态保护/水印/Markdown，属于「配置了接管却未接管」的语义落差，静默
+	// 发生在安全侧不可接受，必须留下可归因的日志。未配置任何响应变换器时
+	// 不记录，避免视频下载等大响应场景刷屏。
+	if responseEntityTransformerForSiteAndClient(rt, c, clientIP) != nil {
+		slog.WarnContext(ctx, "response transform skipped: upstream body exceeds buffer limit",
+			slog.String("request_id", responseRequestID(c)),
+			slog.String("bind", rt.Bind),
+			slog.Uint64("site_id", uint64(rt.Site.ID)),
+			slog.Int64("buffer_limit_bytes", maxStreamTransformBufferBytes),
+			slog.Int("status_code", resp.StatusCode),
+			slog.String("content_type", resp.Header.Get("Content-Type")),
+		)
 	}
 
 	proxytransport.SetUpstreamHTTPProtocol(c, resp.UpstreamHTTPProtocol)
@@ -2021,7 +2277,7 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 	}
 	upstreamCtx, cancelUpstream := context.WithCancel(upstreamParentCtx)
 	res := proxytransport.ResolveUpstreamBase(rt, base)
-	req, err := buildUpstreamRequest(upstreamCtx, c, res.Normalized, clientIP, origHost, rt.PreserveOriginalHost)
+	req, err := buildUpstreamRequest(upstreamCtx, c, res.Normalized, clientIP, origHost, rt.PreserveOriginalHost, resolveUpstreamHostOverride(rt))
 	if err != nil {
 		cancelUpstream()
 		return err
@@ -2071,6 +2327,30 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 		)
 	}
 
+	return ForwardUpstreamResponseForSite(ctx, c, rt, resp, cancelUpstream, clientIP)
+}
+
+/**
+ * ForwardUpstreamResponseForSite 处理已经取得的上游响应。
+ *
+ * 该入口把「响应侧接管」的全部能力收敛到一处：响应头/状态码落地、响应阶段
+ * JS 与 Lua 脚本裁决、动态保护（混淆/水印）、HTML→Markdown、客户端压缩协商、
+ * trailer 转发，以及响应体超限时降级为原样流式转发。
+ *
+ * 单独暴露给「自己发起上游请求、拿到响应后需要按上游实际 Content-Type 决定
+ * 后续处理」的入口复用。当前调用方是 SSE 独立入口：客户端的 Accept 头只是
+ * 偏好声明，上游完全可能返回 text/html。若这类响应仍按事件流语义逐块透传，
+ * 响应阶段的全部策略都会静默失效。
+ *
+ * @param ctx 请求上下文。
+ * @param c Hertz 请求上下文。
+ * @param rt 站点运行时。
+ * @param resp 已取得的上游响应。
+ * @param cancelUpstream 取消上游请求上下文的函数。
+ * @param clientIP 客户端地址。
+ * @return 写回下游过程中的错误。
+ */
+func ForwardUpstreamResponseForSite(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRuntime, resp *http.Response, cancelUpstream context.CancelFunc, clientIP net.IP) error {
 	copyResponseHeaders(c, resp.Header)
 	if len(resp.Trailer) > 0 {
 		AddResponseTrailerHeaders(c, resp.Trailer)
@@ -2090,11 +2370,13 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 	}
 
 	// response 阶段 JS 变换器只作用于身份响应实体；与 dynamic/browser sign
-	// 组合后的变换器非 nil 且满足 shouldTransform 条件时进入整体缓冲路径。
+	// 组合后的变换器非 nil 且满足 shouldRunResponseScripts 条件时进入整体
+	// 缓冲路径。状态码不参与判定：3xx/4xx/5xx 同样要被响应脚本裁决，否则
+	// 上游只要返回错误码就能绕过阻断。
 	// 显式传入请求 ctx：图像转换的墙钟预算从它派生，客户端断开或上游取消时
 	// 转换会立即放弃，不再白跑 CPU。
 	resolved := responseEntityTransformerForSiteAndClientWithContext(ctx, rt, c, clientIP)
-	if resolved != nil && shouldTransformIdentityResponse(c, resp.StatusCode) {
+	if resolved != nil && shouldRunResponseScripts(c, resp.StatusCode) {
 		return forwardHTTPWithTransform(ctx, c, rt, resp, cancelUpstream, resolved, clientIP)
 	}
 
@@ -2334,6 +2616,9 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 			}
 			cancelUpstream()
 			copyResponseTrailers(c, resp)
+			// 响应体已完整缓冲且随后下发确定的 Content-Length，访问日志
+			// 按最终实体大小记录：客户端收到的大小是确定的，记为未知会让
+			// 日志与实际不一致（与已声明长度的完整响应同一统计口径）。
 			c.Response.Header.Set("Content-Length", strconv.Itoa(len(buffered)))
 			c.Response.SetBodyRaw(buffered)
 			return nil
@@ -2353,7 +2638,7 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 	return nil
 }
 
-// isStreamingResponseContentType 判断响应是否声明了不可缓冲的流式语义。
+// IsStreamingResponseContentType 判断响应是否声明了不可缓冲的流式语义。
 //
 // text/event-stream（SSE）、application/x-ndjson（行式日志流）与
 // multipart/x-mixed-replace（MJPEG）依赖逐块即时下发，缓冲会破坏其实时性，
@@ -2362,6 +2647,10 @@ func forwardHTTP(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRun
 //
 // @param h 上游响应头。
 // @return 是否属于不可缓冲的流式类型。
+func IsStreamingResponseContentType(h http.Header) bool {
+	return isStreamingResponseContentType(h)
+}
+
 func isStreamingResponseContentType(h http.Header) bool {
 	ct := strings.ToLower(strings.TrimSpace(h.Get("Content-Type")))
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
@@ -2384,44 +2673,108 @@ func isStreamingResponseContentType(h http.Header) bool {
  * 的独立拷贝，rest 是可继续读取的剩余流，两者需由调用方拼接后转发，
  * 不会丢失任何字节。
  *
+ * 探测必须在 probeCompleteBodyTimeout 预算内完成：上游只下发响应头、
+ * 首块数据尚未到达时（长轮询、延迟生成的流式响应），同步读取会同时
+ * 扣住响应头，破坏「收到头即下发」的流式语义。预算耗尽后把已读前缀
+ * 交给管道读取器，由调用方按流式路径立即写出响应头。
+ *
  * @param bodyReader 上游响应体读取器。
  * @return buffered 已读前缀（独立于池缓冲）；rest 剩余流；complete 是否已读完；
  *   err 读取错误。
  */
 func probeCompleteResponseBody(bodyReader io.Reader) ([]byte, io.Reader, bool, error) {
-	bufp := streamCopyBufPool.Get().(*[]byte)
-	buf := *bufp
-	if cap(buf) < streamProbeSize {
-		buf = make([]byte, streamProbeSize)
-		*bufp = buf
-	} else {
-		buf = buf[:streamProbeSize]
+	type probeResult struct {
+		buffered []byte
+		rest     io.Reader
+		complete bool
+		err      error
 	}
-	defer putStreamCopyBuf(bufp)
+	ch := make(chan probeResult, 1)
+	go func() {
+		bufp := streamCopyBufPool.Get().(*[]byte)
+		buf := *bufp
+		if cap(buf) < streamProbeSize {
+			buf = make([]byte, streamProbeSize)
+			*bufp = buf
+		} else {
+			buf = buf[:streamProbeSize]
+		}
+		defer putStreamCopyBuf(bufp)
 
-	n, err := bodyReader.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, nil, false, err
-	}
-	if errors.Is(err, io.EOF) {
-		return append([]byte(nil), buf[:n]...), bytes.NewReader(nil), true, nil
-	}
-	if n < streamProbeSize {
-		n2, err2 := bodyReader.Read(buf[n:])
-		n += n2
-		if errors.Is(err2, io.EOF) {
-			return append([]byte(nil), buf[:n]...), bytes.NewReader(nil), true, nil
+		n, err := bodyReader.Read(buf)
+		for n == 0 && err == nil {
+			n, err = bodyReader.Read(buf)
 		}
-		if err2 != nil {
-			return nil, nil, false, err2
+		if err != nil && !errors.Is(err, io.EOF) {
+			ch <- probeResult{err: err}
+			return
 		}
+		if errors.Is(err, io.EOF) {
+			ch <- probeResult{buffered: append([]byte(nil), buf[:n]...), complete: true}
+			return
+		}
+		if n == streamProbeSize {
+			// 首块恰好读满探测缓冲：上游极可能仍在发送，直接按流式处理。
+			ch <- probeResult{buffered: append([]byte(nil), buf[:n]...), rest: bodyReader}
+			return
+		}
+		// 首块未满：用短时 EOF 探测确认响应是否已经完整。探测本身带
+		// probeEOFTimeout 预算，不会为「上游暂不发后续数据」阻塞响应头。
 		rest, complete, probeErr := probeStreamEOF(bodyReader)
 		if probeErr != nil {
-			return nil, nil, false, probeErr
+			ch <- probeResult{err: probeErr}
+			return
 		}
-		return append([]byte(nil), buf[:n]...), rest, complete, nil
+		ch <- probeResult{buffered: append([]byte(nil), buf[:n]...), rest: rest, complete: complete}
+	}()
+
+	timer := time.NewTimer(probeCompleteBodyTimeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, nil, false, r.err
+		}
+		if r.complete {
+			return r.buffered, bytes.NewReader(nil), true, nil
+		}
+		return r.buffered, r.rest, false, nil
+	case <-timer.C:
+		// 探测超预算：探测 goroutine 会在首块到达后把结果发到 ch，
+		// 这里用管道接管「首块 + 剩余流」，保证调用方立即可写响应头。
+		pr, pw := io.Pipe()
+		go func() {
+			r := <-ch
+			if len(r.buffered) > 0 {
+				if _, err := pw.Write(r.buffered); err != nil {
+					_ = pw.CloseWithError(err)
+					return
+				}
+			}
+			if r.err != nil && !errors.Is(r.err, io.EOF) {
+				_ = pw.CloseWithError(r.err)
+				return
+			}
+			if r.complete || r.rest == nil {
+				_ = pw.Close()
+				return
+			}
+			if _, err := io.Copy(pw, r.rest); err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+			_ = pw.Close()
+		}()
+		return nil, pr, false, nil
 	}
-	return append([]byte(nil), buf[:n]...), bodyReader, false, nil
 }
 
 /**
@@ -2446,6 +2799,21 @@ func forwardHTTPWithTransform(ctx context.Context, c *app.RequestContext, rt sna
 	}
 
 	if truncated {
+		// 响应体超过缓冲上限时无法在内存里施加身份变换，只能退化为原样
+		// 流式转发。这条回退会连带跳过响应阶段的脚本裁决（JS/Lua）与动态
+		// 保护/水印/Markdown 转换，属于「配置了接管却未接管」的语义落差，
+		// 静默发生在安全侧不可接受：这里必须留下可归因的日志。未配置任何
+		// 响应变换器时不记录，避免视频下载等大响应场景刷屏。
+		if transformer != nil {
+			slog.WarnContext(ctx, "response transform skipped: upstream body exceeds buffer limit",
+				slog.String("request_id", responseRequestID(c)),
+				slog.String("bind", rt.Bind),
+				slog.Uint64("site_id", uint64(rt.Site.ID)),
+				slog.Int64("buffer_limit_bytes", maxStreamTransformBufferBytes),
+				slog.Int("status_code", resp.StatusCode),
+				slog.String("content_type", resp.Header.Get("Content-Type")),
+			)
+		}
 		bodyReader := io.MultiReader(bytes.NewReader(body), remaining)
 		c.Response.Header.Del("Content-Encoding")
 		c.Response.Header.Del("Content-Length")
@@ -2826,11 +3194,23 @@ func (s *proxyBodyStream) initCondLocked() {
 const probeEOFTimeout = 5 * time.Millisecond
 
 /**
+ * probeCompleteBodyTimeout 是未知长度响应「完整缓冲探测」的总预算。
+ *
+ * 与 probeEOFTimeout 同量级：探测确认响应完整所花的时间本身就应该和
+ * 一次 EOF 探测相当，任何需要更久等待的响应都应按流式语义立即转发。
+ */
+const probeCompleteBodyTimeout = probeEOFTimeout
+
+/**
  * probeStreamEOF 用一次短时非阻塞读取探测上游响应体是否已经完整。
  *
  * 对 chunked 响应而言，首次 Read 可能返回全部数据字节却不带 EOF —— 零长度
  * 结束块尚未到达。本函数因此另起一个短命 goroutine 读取：若 EOF 在
  * probeEOFTimeout 内到达即判定响应体已全部缓冲，否则 bodyReader 仍可用于流式读取。
+ *
+ * 探测读取使用与首块同级的整块缓冲：读到的字节会作为独立分片继续转发，
+ * 若用 1 字节小读取，单个上游数据块会被拆成多个小分片、进而被转发层拆成
+ * 多个独立的 DATA 帧，破坏下游按块匹配的流式语义。
  *
  * @param bodyReader 上游响应体读取器。
  * @return reader 可继续读的读取器（探测到 EOF 时可能并入探测到的字节）；
@@ -2843,11 +3223,20 @@ func probeStreamEOF(bodyReader io.Reader) (io.Reader, bool, error) {
 	}
 	ch := make(chan probeResult, 1)
 	go func() {
-		var one [1]byte
-		n, err := bodyReader.Read(one[:])
+		bufp := streamCopyBufPool.Get().(*[]byte)
+		buf := *bufp
+		if cap(buf) < streamProbeSize {
+			buf = make([]byte, streamProbeSize)
+			*bufp = buf
+		} else {
+			buf = buf[:streamProbeSize]
+		}
+		defer putStreamCopyBuf(bufp)
+
+		n, err := bodyReader.Read(buf)
 		res := probeResult{err: err}
 		if n > 0 {
-			res.data = append(res.data, one[:n]...)
+			res.data = append([]byte(nil), buf[:n]...)
 		}
 		ch <- res
 	}()

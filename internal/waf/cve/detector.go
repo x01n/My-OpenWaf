@@ -1169,11 +1169,72 @@ func rawTargetHasCVESuspiciousContent(raw string) bool {
 	if raw == "" {
 		return false
 	}
-	if strings.Contains(raw, "%") || looksLikeStdBase64(raw) {
+	// 含 '%' 的目标无需折叠即可定论，保持原实现的判定次序（先 '%'/base64，
+	// 后折叠），避免为这类目标白白分配小写副本。
+	if strings.IndexByte(raw, '%') >= 0 {
 		return true
 	}
 	lower := lowerCVERawTarget(raw)
-	return hasCVEHighRiskPunctuation(raw, lower) || hasCVEKnownIndicator(lower)
+	return rawTargetHasCVESuspiciousContentFast(raw, lower)
+}
+
+/**
+ * rawTargetHasCVESuspiciousContentFast 是 rawTargetHasCVESuspiciousContent 的
+ * 单遍扫描主体，接收调用方已算好的折叠结果。
+ *
+ * 等价改写（判据集合与返回语义完全不变）：
+ *   - 高风险标点与「已知指示前缀首字节」合并为一次扫描：原实现对每个目标
+ *     固定执行一次 ContainsAny 与六次逐类 Contains，合并后只扫一遍。调用方
+ *     已先行排除含 '%' 的目标，故此处不再重复判断。
+ *   - 见过指标前缀首字节时才调用 hasCVEKnownIndicator；该函数内部正是先用
+ *     cveKnownIndicatorStarts 过滤首字节，未见过时必然返回 false，可安全跳过。
+ *   - base64 候选判定保持原样调用，不改变「padding 之后出现字母表字节即
+ *     放行」的既有行为。
+ *
+ * @param raw   原始目标（已确认不含 '%'）。
+ * @param lower 折叠后的小写目标。
+ * @return 是否存在 CVE 可疑内容。
+ */
+func rawTargetHasCVESuspiciousContentFast(raw, lower string) bool {
+	punct, indicator := scanCVETargetBytes(raw)
+	if punct {
+		if hasCVEHighRiskPunctuation(raw, lower) {
+			return true
+		}
+		if !indicator {
+			return false
+		}
+		return hasCVEKnownIndicator(lower)
+	}
+	if looksLikeStdBase64(raw) {
+		return true
+	}
+	if !indicator {
+		return false
+	}
+	return hasCVEKnownIndicator(lower)
+}
+
+/**
+ * scanCVETargetBytes 单遍扫描目标字节，统计两类预筛信号。
+ *
+ * @param raw 原始目标。
+ * @return punct     目标含高风险标点或 '%'（'%' 由调用方先行判定，此处仅保持并集语义）。
+ * @return indicator 目标含 CVE 已知指示前缀的首字节。
+ */
+func scanCVETargetBytes(raw string) (punct, indicator bool) {
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		switch b {
+		case '%', '\\', '|', '`', '$', '{', '}', ';', '<', '>', '(', ')', '[', ']':
+			punct = true
+			continue
+		}
+		if cveKnownIndicatorStarts[b>>6]&(1<<(b&63)) != 0 {
+			indicator = true
+		}
+	}
+	return punct, indicator
 }
 
 func rawContentTypeHasCVESuspiciousContent(contentType string) bool {
@@ -1442,317 +1503,6 @@ func rawBodyTokenHasColonCVEIndicator(body []byte, start, end int) bool {
 	return false
 }
 
-func rawBodyHasCVEByteIndicator(body []byte) bool {
-	hasBrace := false
-	hasSemicolon := false
-	hasAngle := false
-	hasParen := false
-	hasBracket := false
-	braceIndicator := false
-	semicolonIndicator := false
-	angleIndicator := false
-	parenIndicator := false
-	bracketIndicator := false
-
-	for i, b := range body {
-		switch b {
-		case '%', '\\', '|', '`':
-			return true
-		case '{', '}':
-			hasBrace = true
-		case ';':
-			hasSemicolon = true
-		case '<', '>':
-			hasAngle = true
-		case '(', ')':
-			hasParen = true
-		case '[', ']':
-			hasBracket = true
-		}
-
-		switch lowerCVEASCIIByte(b) {
-		case '$':
-			if hasRawBodyPrefixFoldAt(body, i, "${") ||
-				hasRawBodyPrefixFoldAt(body, i, "$gt") ||
-				hasRawBodyPrefixFoldAt(body, i, "$ne") ||
-				hasRawBodyPrefixFoldAt(body, i, "$1") ||
-				hasRawBodyPrefixFoldAt(body, i, "$regex") ||
-				hasRawBodyPrefixFoldAt(body, i, "$where") ||
-				hasRawBodyPrefixFoldAt(body, i, "$or") ||
-				hasRawBodyPrefixFoldAt(body, i, "$and") ||
-				hasRawBodyPrefixFoldAt(body, i, "$1$2") {
-				return true
-			}
-		case '"':
-			if hasRawBodyPrefixFoldAt(body, i, `"alg":"none`) {
-				return true
-			}
-		case '#':
-			if hasRawBodyPrefixFoldAt(body, i, "#_member") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "#{") {
-				braceIndicator = true
-			}
-		case '+':
-			if hasRawBodyPrefixFoldAt(body, i, "+adw-") {
-				return true
-			}
-		case '.':
-			if hasRawBodyPrefixFoldAt(body, i, "../") ||
-				hasRawBodyPrefixFoldAt(body, i, "..\\") ||
-				hasRawBodyPrefixFoldAt(body, i, "....//") {
-				return true
-			}
-		case '/':
-			if hasRawBodyPrefixFoldAt(body, i, "/sys/dict/loadtreedata") ||
-				hasRawBodyPrefixFoldAt(body, i, "/sys/duplicate/check") ||
-				hasRawBodyPrefixFoldAt(body, i, "/sys/user/querysysuser") ||
-				hasRawBodyPrefixFoldAt(body, i, "/cgi-bin/") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.env") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.git/config") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.htaccess") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.htpasswd") ||
-				hasRawBodyPrefixFoldAt(body, i, "/wp-config.php") ||
-				hasRawBodyPrefixFoldAt(body, i, "/web.config") ||
-				hasRawBodyPrefixFoldAt(body, i, "/database.yml") ||
-				hasRawBodyPrefixFoldAt(body, i, "/settings.py") ||
-				hasRawBodyPrefixFoldAt(body, i, "/application.properties") ||
-				hasRawBodyPrefixFoldAt(body, i, "/etc/passwd") ||
-				hasRawBodyPrefixFoldAt(body, i, "/etc/shadow") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.ds_store") ||
-				hasRawBodyPrefixFoldAt(body, i, "/.svn/entries") {
-				return true
-			}
-		case '0':
-			if hasRawBodyPrefixFoldAt(body, i, "0x") {
-				return true
-			}
-		case '1':
-			if hasRawBodyPrefixFoldAt(body, i, "169.254.169.254") {
-				return true
-			}
-		case '<':
-			if hasRawBodyPrefixFoldAt(body, i, "<!doctype") ||
-				hasRawBodyPrefixFoldAt(body, i, "<!entity") ||
-				hasRawBodyPrefixFoldAt(body, i, "<sorted-set>") ||
-				hasRawBodyPrefixFoldAt(body, i, "<dynamic-proxy>") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "<script") ||
-				hasRawBodyPrefixFoldAt(body, i, "</") {
-				angleIndicator = true
-			}
-		case '@':
-			if hasRawBodyPrefixFoldAt(body, i, "@type") ||
-				hasRawBodyPrefixFoldAt(body, i, "@fs/") {
-				return true
-			}
-		case '_':
-			if hasRawBodyPrefixFoldAt(body, i, "__proto__") ||
-				hasRawBodyPrefixFoldAt(body, i, "__viewstate") {
-				return true
-			}
-		case 'a':
-			if hasRawBodyPrefixFoldAt(body, i, "actuator/gateway") ||
-				hasRawBodyPrefixFoldAt(body, i, "addresponseheader") ||
-				hasRawBodyPrefixFoldAt(body, i, "actioncontext") ||
-				hasRawBodyPrefixFoldAt(body, i, "authhash") ||
-				hasRawBodyPrefixFoldAt(body, i, "aws4-hmac-sha256") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "async=false") ||
-				hasRawBodyPrefixFoldAt(body, i, "a:") {
-				braceIndicator = true
-			}
-		case 'c':
-			if hasRawBodyPrefixFoldAt(body, i, "cgi-bin/fwbcgi") ||
-				hasRawBodyPrefixFoldAt(body, i, "cgiinfo") ||
-				hasRawBodyPrefixFoldAt(body, i, "charset=utf-7") ||
-				hasRawBodyPrefixFoldAt(body, i, "charset=utf-16") ||
-				hasRawBodyPrefixFoldAt(body, i, "charset=utf-32") ||
-				hasRawBodyPrefixFoldAt(body, i, "child_process") ||
-				hasRawBodyPrefixFoldAt(body, i, "class.forname") ||
-				hasRawBodyPrefixFoldAt(body, i, "classloader") ||
-				hasRawBodyPrefixFoldAt(body, i, "compresseddatatable") ||
-				hasRawBodyPrefixFoldAt(body, i, "constructor") ||
-				hasRawBodyPrefixFoldAt(body, i, "content-length") ||
-				hasRawBodyPrefixFoldAt(body, i, "customcss") {
-				return true
-			}
-		case 'd':
-			if hasRawBodyPrefixFoldAt(body, i, "deploywebpackage.do") ||
-				hasRawBodyPrefixFoldAt(body, i, "developmentserver") ||
-				hasRawBodyPrefixFoldAt(body, i, "diagnostic.cgi") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "drop") ||
-				hasRawBodyPrefixFoldAt(body, i, "delete") {
-				semicolonIndicator = true
-			}
-		case 'e':
-			if hasRawBodyPrefixFoldAt(body, i, "eval-stdin") ||
-				hasRawBodyPrefixFoldAt(body, i, "expression=") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "exec") {
-				semicolonIndicator = true
-				parenIndicator = true
-			}
-		case 'f':
-			if hasRawBodyPrefixFoldAt(body, i, "file://") {
-				return true
-			}
-		case 'g':
-			if hasRawBodyPrefixFoldAt(body, i, "garequestaction=activate") ||
-				hasRawBodyPrefixFoldAt(body, i, "getruntime") ||
-				hasRawBodyPrefixFoldAt(body, i, "globalprotect") ||
-				hasRawBodyPrefixFoldAt(body, i, "graphql") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "groovy") ||
-				hasRawBodyPrefixFoldAt(body, i, "globalthis") {
-				braceIndicator = true
-				bracketIndicator = true
-			}
-		case 'h':
-			if hasRawBodyPrefixFoldAt(body, i, "hostcheck_validate") ||
-				hasRawBodyPrefixFoldAt(body, i, "hostname") ||
-				hasRawBodyPrefixFoldAt(body, i, "http://") ||
-				hasRawBodyPrefixFoldAt(body, i, "https://") {
-				return true
-			}
-		case 'i':
-			if hasRawBodyPrefixFoldAt(body, i, "ifconfig") ||
-				hasRawBodyPrefixFoldAt(body, i, "introspection") ||
-				hasRawBodyPrefixFoldAt(body, i, "invokefunction") ||
-				hasRawBodyPrefixFoldAt(body, i, "ipconfig") ||
-				hasRawBodyPrefixFoldAt(body, i, "iso-2022-jp") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "insert") {
-				semicolonIndicator = true
-			}
-		case 'j':
-			if hasRawBodyPrefixFoldAt(body, i, "java.lang.runtime") ||
-				hasRawBodyPrefixFoldAt(body, i, "javax.faces.viewstate") ||
-				hasRawBodyPrefixFoldAt(body, i, "javax.naming") ||
-				hasRawBodyPrefixFoldAt(body, i, "jdbc:") ||
-				hasRawBodyPrefixFoldAt(body, i, "jndi:") ||
-				hasRawBodyPrefixFoldAt(body, i, "json-patch+json") {
-				return true
-			}
-		case 'l':
-			if hasRawBodyPrefixFoldAt(body, i, "ldap://") ||
-				hasRawBodyPrefixFoldAt(body, i, "ldaps://") ||
-				hasRawBodyPrefixFoldAt(body, i, "loginok.html") {
-				return true
-			}
-		case 'm':
-			if hasRawBodyPrefixFoldAt(body, i, "metadata.google") ||
-				hasRawBodyPrefixFoldAt(body, i, "metadatauploader") ||
-				hasRawBodyPrefixFoldAt(body, i, "msotlpn_dwp") ||
-				hasRawBodyPrefixFoldAt(body, i, "multipart/form-data") {
-				return true
-			}
-		case 'n':
-			if hasRawBodyPrefixFoldAt(body, i, "net user") {
-				return true
-			}
-		case 'o':
-			if hasRawBodyPrefixFoldAt(body, i, "objectclass=") ||
-				hasRawBodyPrefixFoldAt(body, i, "ognl") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "o:") {
-				braceIndicator = true
-			}
-		case 'p':
-			if hasRawBodyPrefixFoldAt(body, i, "php://") ||
-				hasRawBodyPrefixFoldAt(body, i, "ping.cgi") ||
-				hasRawBodyPrefixFoldAt(body, i, "priorityqueue") ||
-				hasRawBodyPrefixFoldAt(body, i, "processbuilder") {
-				return true
-			}
-		case 'r':
-			if hasRawBodyPrefixFoldAt(body, i, "raw??") ||
-				hasRawBodyPrefixFoldAt(body, i, "reflect.method") ||
-				hasRawBodyPrefixFoldAt(body, i, "rememberme=") ||
-				hasRawBodyPrefixFoldAt(body, i, "rmi://") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "runtime") {
-				parenIndicator = true
-			}
-		case 's':
-			if hasRawBodyPrefixFoldAt(body, i, "scriptengine") ||
-				hasRawBodyPrefixFoldAt(body, i, "serializ") ||
-				hasRawBodyPrefixFoldAt(body, i, "shift-jis") ||
-				hasRawBodyPrefixFoldAt(body, i, "signout.aspx") ||
-				hasRawBodyPrefixFoldAt(body, i, "solrsearch") ||
-				hasRawBodyPrefixFoldAt(body, i, "spinstall0.aspx") ||
-				hasRawBodyPrefixFoldAt(body, i, "swupdatefileuploader") ||
-				hasRawBodyPrefixFoldAt(body, i, "syscmd.cgi") ||
-				hasRawBodyPrefixFoldAt(body, i, "systeminfo") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "select") ||
-				hasRawBodyPrefixFoldAt(body, i, "system") {
-				semicolonIndicator = true
-			}
-		case 't':
-			if hasRawBodyPrefixFoldAt(body, i, "themeeditor") ||
-				hasRawBodyPrefixFoldAt(body, i, "toolshell") ||
-				hasRawBodyPrefixFoldAt(body, i, "toolpane.aspx") ||
-				hasRawBodyPrefixFoldAt(body, i, "transfer-encoding") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "this[") {
-				bracketIndicator = true
-			}
-		case 'u':
-			if hasRawBodyPrefixFoldAt(body, i, "uname") ||
-				hasRawBodyPrefixFoldAt(body, i, "unlicensed.xhtml") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "union") ||
-				hasRawBodyPrefixFoldAt(body, i, "unserialize") ||
-				hasRawBodyPrefixFoldAt(body, i, "update") {
-				semicolonIndicator = true
-				braceIndicator = true
-			}
-		case 'v':
-			if hasRawBodyPrefixFoldAt(body, i, "validate/code") ||
-				hasRawBodyPrefixFoldAt(body, i, "valuestack") {
-				return true
-			}
-		case 'w':
-			if hasRawBodyPrefixFoldAt(body, i, "webinterface/function") ||
-				hasRawBodyPrefixFoldAt(body, i, "whoami") {
-				return true
-			}
-			if hasRawBodyPrefixFoldAt(body, i, "window[") {
-				bracketIndicator = true
-			}
-		case 'x':
-			if hasRawBodyPrefixFoldAt(body, i, "x-middleware") {
-				return true
-			}
-		case ')':
-			if hasRawBodyPrefixFoldAt(body, i, ")(|") ||
-				hasRawBodyPrefixFoldAt(body, i, ")(uid=") {
-				return true
-			}
-		}
-	}
-
-	return (hasBrace && braceIndicator) ||
-		(hasSemicolon && semicolonIndicator) ||
-		(hasAngle && angleIndicator) ||
-		(hasParen && parenIndicator) ||
-		(hasBracket && bracketIndicator)
-}
-
 func hasRawBodyPrefixFoldAt(body []byte, offset int, prefix string) bool {
 	if len(body)-offset < len(prefix) {
 		return false
@@ -1951,37 +1701,48 @@ func newCustomCVEMatch(cr compiledCustomRule, target string) CVEMatch {
 // hasCVESuspiciousContent 是廉价的预过滤：对明显干净的请求直接跳过 CVE 扫描，
 // 判据为常见利用特征。
 func hasCVEHighRiskPunctuation(raw, lower string) bool {
-	if strings.ContainsAny(raw, "\\|`") {
+	var hasPipeOrBacktick bool
+	if strings.IndexByte(raw, '\\') >= 0 {
 		return true
 	}
-	if strings.Contains(raw, "$") {
-		if strings.Contains(lower, "${") || strings.Contains(lower, "$gt") || strings.Contains(lower, "$ne") || strings.Contains(lower, "$regex") || strings.Contains(lower, "$where") || strings.Contains(lower, "$or") || strings.Contains(lower, "$and") || strings.Contains(lower, "$1$2") {
+	if strings.IndexByte(raw, '|') >= 0 {
+		hasPipeOrBacktick = true
+	}
+	if hasPipeOrBacktick || strings.IndexByte(raw, '`') >= 0 {
+		return true
+	}
+	if strings.IndexByte(raw, '$') >= 0 {
+		if cveGateDollar.containsAny(lower) {
 			return true
 		}
 		// NGINX rewrite 多捕获引用分离形态($1 与 $2 同视窗但不相邻)
-		return strings.Contains(lower, "$1") && strings.Contains(lower, "$2")
+		return cveGateDollarCapture1.containsAny(lower) && cveGateDollarCapture2.containsAny(lower)
 	}
-	if strings.Contains(raw, "{") || strings.Contains(raw, "}") {
-		return strings.Contains(lower, "${") || strings.Contains(lower, "#{") || strings.Contains(lower, "{{") || strings.Contains(lower, "expression=") || strings.Contains(lower, "groovy") || strings.Contains(lower, "async=false") || strings.Contains(lower, "addresponseheader") || strings.Contains(lower, "unserialize") || strings.Contains(lower, "o:") || strings.Contains(lower, "a:")
+	if strings.IndexByte(raw, '{') >= 0 || strings.IndexByte(raw, '}') >= 0 {
+		return cveGateBrace.containsAny(lower)
 	}
-	if strings.Contains(raw, ";") {
-		return strings.Contains(lower, "select") || strings.Contains(lower, "union") || strings.Contains(lower, "drop") || strings.Contains(lower, "insert") || strings.Contains(lower, "update") || strings.Contains(lower, "delete") || strings.Contains(lower, "exec") || strings.Contains(lower, "system") || strings.Contains(lower, "whoami") || strings.Contains(lower, "uname") || strings.Contains(lower, "ifconfig") || strings.Contains(lower, "ipconfig") ||
-			strings.Contains(lower, "users;.jsp") || strings.Contains(lower, "/hax?")
+	if strings.IndexByte(raw, ';') >= 0 {
+		return cveGateSemicolon.containsAny(lower)
 	}
-	if strings.Contains(raw, "<") || strings.Contains(raw, ">") {
-		return strings.Contains(lower, "<!") || strings.Contains(lower, "<script") || strings.Contains(lower, "<sorted-set") || strings.Contains(lower, "<dynamic-proxy") || strings.Contains(lower, "</")
+	if strings.IndexByte(raw, '<') >= 0 || strings.IndexByte(raw, '>') >= 0 {
+		return cveGateAngle.containsAny(lower)
 	}
-	if strings.Contains(raw, "(") || strings.Contains(raw, ")") {
-		return strings.Contains(lower, "${") || strings.Contains(lower, "jndi:") || strings.Contains(lower, "runtime") || strings.Contains(lower, "exec") || strings.Contains(lower, "processbuilder") || strings.Contains(lower, "class.forname") || strings.Contains(lower, "objectclass=") || strings.Contains(lower, ")(|") || strings.Contains(lower, ")(uid=")
+	if strings.IndexByte(raw, '(') >= 0 || strings.IndexByte(raw, ')') >= 0 {
+		return cveGateParen.containsAny(lower)
 	}
-	if strings.Contains(raw, "[") || strings.Contains(raw, "]") {
-		return strings.Contains(lower, "this[") || strings.Contains(lower, "window[") || strings.Contains(lower, "globalthis") || strings.Contains(lower, "constructor") || strings.Contains(lower, "__proto__")
+	if strings.IndexByte(raw, '[') >= 0 || strings.IndexByte(raw, ']') >= 0 {
+		return cveGateBracket.containsAny(lower)
 	}
 	return false
 }
 
 func hasCVESuspiciousContent(req *CVERequest) bool {
 	if checkHTTPSmuggling(req) {
+		return true
+	}
+	// 结构化 API 入口（JSON + base64 载荷）不含任何高风险标点，若不在此放行
+	// 会在规则层之前被丢弃；本函数只放行，不产生命中（见其文档注释）。
+	if hasStructuredCVEAPIEndpoint(req) {
 		return true
 	}
 	if hasCVEHeaderNameIndicator(req.Headers) {
@@ -2002,6 +1763,25 @@ func hasCVESuspiciousContent(req *CVERequest) bool {
 	return false
 }
 
+/**
+ * hasStructuredCVEAPIEndpoint 判断请求是否落在「结构化 API 攻击入口」上。
+ *
+ * hasCVESuspiciousContent 以高风险标点与已知指示前缀为依据跳过明显干净的请求。
+ * JSON + base64 载荷类攻击（Telerik Report Server 报表上传）整串不含任何高风险
+ * 标点，会在进入任何规则之前被判为干净而丢弃。本函数只对已知的这类入口放行到
+ * 规则层：它本身不产生命中，命中与否仍由各规则自己的严格判据决定。
+ *
+ * @param req 归一化请求
+ * @return 属于需要放行的结构化入口返回 true
+ */
+func hasStructuredCVEAPIEndpoint(req *CVERequest) bool {
+	path := req.DecodedPath
+	if path == "" {
+		path = req.Path
+	}
+	return cvePathIs(path, telerikRegisterPath) || cvePathIs(path, telerikReportAPI)
+}
+
 func hasCVEHeaderNameIndicator(headers map[string]string) bool {
 	for k, v := range headers {
 		if strings.EqualFold(k, "x-middleware-subrequest") && strings.Contains(strings.ToLower(v), "middleware") {
@@ -2015,231 +1795,27 @@ func hasPrefixAt(s string, offset int, prefix string) bool {
 	return len(s)-offset >= len(prefix) && strings.HasPrefix(s[offset:], prefix)
 }
 
+// hasCVEKnownIndicator 判定 lower 中是否出现任一 CVE 已知攻击前缀。
+// 原实现对每个「热点字节」逐一尝试 130 个 hasPrefixAt；现改为两级闸门：
+// 先用首字节位图快速排除绝大多数位置，再用次字节位图收窄到唯一候选
+// 区间，最后仅在区间内做少量 hasPrefixAt 精确比对。判定语义不变。
 func hasCVEKnownIndicator(lower string) bool {
 	for i := 0; i < len(lower); i++ {
-		switch lower[i] {
-		case '$':
-			if hasPrefixAt(lower, i, "$gt") || hasPrefixAt(lower, i, "$ne") ||
-				hasPrefixAt(lower, i, "$regex") || hasPrefixAt(lower, i, "$where") ||
-				hasPrefixAt(lower, i, "$or") || hasPrefixAt(lower, i, "$and") ||
-				hasPrefixAt(lower, i, "$1$2") {
-				return true
-			}
-		case '"':
-			if hasPrefixAt(lower, i, `"alg":"none`) {
-				return true
-			}
-		case '#':
-			if hasPrefixAt(lower, i, "#_member") {
-				return true
-			}
-		case '%':
-			if hasPrefixAt(lower, i, "%0d%0a") || hasPrefixAt(lower, i, "%2e%2e") ||
-				hasPrefixAt(lower, i, "%ad") || hasPrefixAt(lower, i, "%252e") ||
-				hasPrefixAt(lower, i, "%c0%af") || hasPrefixAt(lower, i, "%ef%bc%8f") {
-				return true
-			}
-		case '+':
-			if hasPrefixAt(lower, i, "+adw-") {
-				return true
-			}
-		case '.':
-			if hasPrefixAt(lower, i, "../") || hasPrefixAt(lower, i, "..\\") ||
-				hasPrefixAt(lower, i, "....//") {
-				return true
-			}
-		case '/':
-			if hasPrefixAt(lower, i, "/sys/dict/loadtreedata") ||
-				hasPrefixAt(lower, i, "/sys/duplicate/check") ||
-				hasPrefixAt(lower, i, "/sys/user/querysysuser") ||
-				hasPrefixAt(lower, i, "/cgi-bin/") ||
-				hasPrefixAt(lower, i, "/.env") ||
-				hasPrefixAt(lower, i, "/.git/config") ||
-				hasPrefixAt(lower, i, "/.htaccess") ||
-				hasPrefixAt(lower, i, "/.htpasswd") ||
-				hasPrefixAt(lower, i, "/wp-config.php") ||
-				hasPrefixAt(lower, i, "/web.config") ||
-				hasPrefixAt(lower, i, "/database.yml") ||
-				hasPrefixAt(lower, i, "/settings.py") ||
-				hasPrefixAt(lower, i, "/application.properties") ||
-				hasPrefixAt(lower, i, "/etc/passwd") ||
-				hasPrefixAt(lower, i, "/etc/shadow") ||
-				hasPrefixAt(lower, i, "/.ds_store") ||
-				hasPrefixAt(lower, i, "/.svn/entries") ||
-				hasPrefixAt(lower, i, "/hax?") ||
-				hasPrefixAt(lower, i, "/app/rest/users;.jsp") ||
-				hasPrefixAt(lower, i, "/jnlpjars/") {
-				return true
-			}
-		case '0':
-			if hasPrefixAt(lower, i, "0x") {
-				return true
-			}
-		case '1':
-			if hasPrefixAt(lower, i, "169.254.169.254") {
-				return true
-			}
-		case '<':
-			if hasPrefixAt(lower, i, "<!doctype") ||
-				hasPrefixAt(lower, i, "<!entity") ||
-				hasPrefixAt(lower, i, "<sorted-set>") ||
-				hasPrefixAt(lower, i, "<dynamic-proxy>") {
-				return true
-			}
-		case '@':
-			if hasPrefixAt(lower, i, "@type") || hasPrefixAt(lower, i, "@fs/") {
-				return true
-			}
-		case '_':
-			if hasPrefixAt(lower, i, "__proto__") {
-				return true
-			}
-		case 'a':
-			if hasPrefixAt(lower, i, "actuator/gateway") ||
-				hasPrefixAt(lower, i, "addresponseheader") ||
-				hasPrefixAt(lower, i, "actioncontext") ||
-				hasPrefixAt(lower, i, "authhash") ||
-				hasPrefixAt(lower, i, "aws4-hmac-sha256") {
-				return true
-			}
-		case 'c':
-			if hasPrefixAt(lower, i, "cgi-bin/fwbcgi") ||
-				hasPrefixAt(lower, i, "cgiinfo") ||
-				hasPrefixAt(lower, i, "charset=utf-7") ||
-				hasPrefixAt(lower, i, "charset=utf-16") ||
-				hasPrefixAt(lower, i, "charset=utf-32") ||
-				hasPrefixAt(lower, i, "child_process") ||
-				hasPrefixAt(lower, i, "class.forname") ||
-				hasPrefixAt(lower, i, "classloader") ||
-				hasPrefixAt(lower, i, "constructor") ||
-				hasPrefixAt(lower, i, "content-length") ||
-				hasPrefixAt(lower, i, "customcss") {
-				return true
-			}
-		case 'd':
-			if hasPrefixAt(lower, i, "deploywebpackage.do") ||
-				hasPrefixAt(lower, i, "developmentserver") ||
-				hasPrefixAt(lower, i, "diagnostic.cgi") {
-				return true
-			}
-		case 'e':
-			if hasPrefixAt(lower, i, "eval-stdin") ||
-				hasPrefixAt(lower, i, "expression=") {
-				return true
-			}
-		case 'f':
-			if hasPrefixAt(lower, i, "file://") {
-				return true
-			}
-		case 'g':
-			if hasPrefixAt(lower, i, "garequestaction=activate") ||
-				hasPrefixAt(lower, i, "getruntime") ||
-				hasPrefixAt(lower, i, "globalprotect") ||
-				hasPrefixAt(lower, i, "graphql") {
-				return true
-			}
-		case 'h':
-			if hasPrefixAt(lower, i, "hostcheck_validate") ||
-				hasPrefixAt(lower, i, "hostname") ||
-				hasPrefixAt(lower, i, "http://") ||
-				hasPrefixAt(lower, i, "https://") {
-				return true
-			}
-		case 'i':
-			if hasPrefixAt(lower, i, "ifconfig") ||
-				hasPrefixAt(lower, i, "introspection") ||
-				hasPrefixAt(lower, i, "invokefunction") ||
-				hasPrefixAt(lower, i, "ipconfig") ||
-				hasPrefixAt(lower, i, "iso-2022-jp") {
-				return true
-			}
-		case 'j':
-			if hasPrefixAt(lower, i, "java.lang.runtime") ||
-				hasPrefixAt(lower, i, "javax.faces.viewstate") ||
-				hasPrefixAt(lower, i, "javax.naming") ||
-				hasPrefixAt(lower, i, "jdbc:") ||
-				hasPrefixAt(lower, i, "jndi:") ||
-				hasPrefixAt(lower, i, "json-patch+json") {
-				return true
-			}
-		case 'l':
-			if hasPrefixAt(lower, i, "ldap://") ||
-				hasPrefixAt(lower, i, "ldaps://") ||
-				hasPrefixAt(lower, i, "loginok.html") {
-				return true
-			}
-		case 'm':
-			if hasPrefixAt(lower, i, "metadata.google") ||
-				hasPrefixAt(lower, i, "metadatauploader") ||
-				hasPrefixAt(lower, i, "multipart/form-data") {
-				return true
-			}
-		case 'n':
-			if hasPrefixAt(lower, i, "net user") {
-				return true
-			}
-		case 'o':
-			if hasPrefixAt(lower, i, "objectclass=") ||
-				hasPrefixAt(lower, i, "ognl") {
-				return true
-			}
-		case 'p':
-			if hasPrefixAt(lower, i, "php://") ||
-				hasPrefixAt(lower, i, "ping.cgi") ||
-				hasPrefixAt(lower, i, "priorityqueue") ||
-				hasPrefixAt(lower, i, "processbuilder") ||
-				hasPrefixAt(lower, i, "psemhub") {
-				return true
-			}
-		case 'r':
-			if hasPrefixAt(lower, i, "raw??") ||
-				hasPrefixAt(lower, i, "react-server-dom-webpack") ||
-				hasPrefixAt(lower, i, "reflect.method") ||
-				hasPrefixAt(lower, i, "rememberme=") ||
-				hasPrefixAt(lower, i, "rmi://") {
-				return true
-			}
-		case 's':
-			if hasPrefixAt(lower, i, "scriptengine") ||
-				hasPrefixAt(lower, i, "serializ") ||
-				hasPrefixAt(lower, i, "server actions") ||
-				hasPrefixAt(lower, i, "shift-jis") ||
-				hasPrefixAt(lower, i, "signout.aspx") ||
-				hasPrefixAt(lower, i, "solrsearch") ||
-				hasPrefixAt(lower, i, "spinstall0.aspx") ||
-				hasPrefixAt(lower, i, "swupdatefileuploader") ||
-				hasPrefixAt(lower, i, "syscmd.cgi") ||
-				hasPrefixAt(lower, i, "systeminfo") {
-				return true
-			}
-		case 't':
-			if hasPrefixAt(lower, i, "themeeditor") ||
-				hasPrefixAt(lower, i, "toolshell") ||
-				hasPrefixAt(lower, i, "toolpane.aspx") ||
-				hasPrefixAt(lower, i, "transfer-encoding") {
-				return true
-			}
-		case 'u':
-			if hasPrefixAt(lower, i, "uname") ||
-				hasPrefixAt(lower, i, "unlicensed.xhtml") {
-				return true
-			}
-		case 'v':
-			if hasPrefixAt(lower, i, "validate/code") ||
-				hasPrefixAt(lower, i, "valuestack") {
-				return true
-			}
-		case 'w':
-			if hasPrefixAt(lower, i, "webinterface/function") ||
-				hasPrefixAt(lower, i, "whoami") {
-				return true
-			}
-		case 'x':
-			if hasPrefixAt(lower, i, "x-middleware") {
-				return true
-			}
-		case ')':
-			if hasPrefixAt(lower, i, ")(|") || hasPrefixAt(lower, i, ")(uid=") {
+		b := lower[i]
+		if cveKnownIndicatorStarts[b>>6]&(1<<(b&63)) == 0 {
+			continue
+		}
+		group := &cveKnownIndicatorGroups[b]
+		if i+1 >= len(lower) {
+			// 所有前缀长度均 >= 2，末字节不可能构成完整命中。
+			return false
+		}
+		nb := lower[i+1]
+		if group.second[nb>>6]&(1<<(nb&63)) == 0 {
+			continue
+		}
+		for j := int(group.lo); j < int(group.hi); j++ {
+			if hasPrefixAt(lower, i, cveKnownIndicatorPrefixes[j]) {
 				return true
 			}
 		}

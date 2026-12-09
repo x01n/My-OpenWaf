@@ -222,7 +222,7 @@ func buildTLSCapabilityStatuses(networkDefaults snapshot.NetworkDefaults, tlsDef
 		{Key: "ssl_1", Label: "SSL 1", Status: "not_supported", Detail: "当前 Go/Hertz 数据面不支持 SSL 1 成功握手；仅保留历史协议状态展示，不进入运行态 TLS 配置。", Missing: true},
 		{Key: "ssl_2", Label: "SSL 2", Status: "not_supported", Detail: "当前 Go/Hertz 数据面不支持 SSL 2 成功握手；仅保留历史协议状态展示，不进入运行态 TLS 配置。", Missing: true},
 		{Key: "ssl_3", Label: "SSL 3", Status: "not_supported", Detail: "当前 Go/Hertz 数据面不支持 SSL 3 成功握手；仅保留历史协议状态展示，不进入运行态 TLS 配置。", Missing: true},
-		{Key: "alpn", Label: "ALPN", Status: "supported", Detail: "当前快照继承站点默认 ALPN 为 " + runtimeALPNDetail(networkDefaults, tlsDefaults) + "；站点级 ALPN 可继续覆盖。"},
+		{Key: "alpn", Label: "ALPN", Status: "supported", Detail: "当前快照继承站点默认 ALPN 为 " + runtimeALPNDetail(networkDefaults) + "；站点级 ALPN 可继续覆盖。"},
 		{Key: "npn", Label: "NPN", Status: "not_supported", Detail: "当前运行态没有 NPN 配置路径；ALPN 不能等同为 NPN。", Missing: true},
 		{Key: "session_ticket", Label: "Session Ticket", Status: boolStatus(tlsDefaults.SessionTicketsEnabled), Detail: boolDetail(tlsDefaults.SessionTicketsEnabled, "当前快照启用 TLS Session Ticket；session_tickets_enabled 已映射到 tls.Config.SessionTicketsDisabled。", "当前快照关闭 TLS Session Ticket；session_tickets_enabled 已映射到 tls.Config.SessionTicketsDisabled。")},
 		runtimeAllow0RTTCapability(tlsDefaults),
@@ -412,13 +412,7 @@ func runtimeEffectiveHTTP3Enabled(siteRT snapshot.SiteRuntime) bool {
 	if !defaults.HTTP3Enabled {
 		return false
 	}
-	_, effectiveALPN := snapshot.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, defaults, siteRT.TLSDefaults)
-	if strings.TrimSpace(effectiveALPN) == "" {
-		effectiveALPN = defaults.DefaultALPN
-		if strings.TrimSpace(effectiveALPN) == "" {
-			effectiveALPN = snapshot.DefaultTLSDefaults().DefaultALPN
-		}
-	}
+	_, effectiveALPN := snapshot.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, defaults)
 	return alpnDetailIncludes(effectiveALPN, "h3")
 }
 
@@ -569,8 +563,8 @@ func snapshotHasOCSPStaple(sn *snapshot.Snapshot) bool {
 	return false
 }
 
-func runtimeALPNDetail(networkDefaults snapshot.NetworkDefaults, tlsDefaults snapshot.TLSDefaults) string {
-	_, alpn := snapshot.EffectiveSiteNetwork("", "", networkDefaults, tlsDefaults)
+func runtimeALPNDetail(networkDefaults snapshot.NetworkDefaults) string {
+	_, alpn := snapshot.EffectiveSiteNetwork("", "", networkDefaults)
 	trimmed := strings.TrimSpace(alpn)
 	if trimmed == "" {
 		return "http/1.1"
@@ -579,7 +573,7 @@ func runtimeALPNDetail(networkDefaults snapshot.NetworkDefaults, tlsDefaults sna
 }
 
 func runtimeHTTP2Detail(networkDefaults snapshot.NetworkDefaults, tlsDefaults snapshot.TLSDefaults) string {
-	effectiveALPN := runtimeALPNDetail(networkDefaults, tlsDefaults)
+	effectiveALPN := runtimeALPNDetail(networkDefaults)
 	if !networkDefaults.HTTP2Enabled {
 		return "当前快照关闭 HTTP/2；继承站点默认 ALPN 为 " + effectiveALPN + "，TLS 监听不会注册 h2。"
 	}
@@ -594,7 +588,7 @@ func runtimeHTTP2Detail(networkDefaults snapshot.NetworkDefaults, tlsDefaults sn
 }
 
 func runtimeHTTP3Detail(networkDefaults snapshot.NetworkDefaults, tlsDefaults snapshot.TLSDefaults) string {
-	effectiveALPN := runtimeALPNDetail(networkDefaults, tlsDefaults)
+	effectiveALPN := runtimeALPNDetail(networkDefaults)
 	if !networkDefaults.HTTP3Enabled {
 		return "当前快照关闭 HTTP/3；继承站点默认 ALPN 为 " + effectiveALPN + "，不会启动 HTTP/3 UDP/QUIC 监听。"
 	}

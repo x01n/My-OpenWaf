@@ -1,15 +1,17 @@
 
-FROM oven/bun:1.4.2-alpine AS frontend
+FROM node:24-alpine AS frontend
 WORKDIR /app/frontend
-COPY frontend/package.json frontend/bun.lock ./
-RUN bun install --frozen-lockfile
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN npm install --global "$(node -p 'require("./package.json").packageManager')" \
+    && pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN mkdir -p /app/internal/core/adminweb/dist
-RUN bun run build
-FROM golang:1.27-alpine AS backend
+RUN pnpm run build
+FROM golang:1.27.3-alpine AS backend
 RUN apk add --no-cache gcc musl-dev
 WORKDIR /app
 COPY go.mod go.sum ./
+COPY third_party/go-sqlite-shim/ ./third_party/go-sqlite-shim/
 RUN go mod download
 COPY . .
 COPY --from=frontend /app/frontend/out ./internal/core/adminweb/dist

@@ -43,6 +43,10 @@ var registryNeedleGroups = map[string][]string{
 		"/backup.", "/dump.sql", "/web-inf/web.xml", "/meta-inf/manifest.mf",
 	},
 	"CVE-2026-35273": {"psemhub"},
+	// Telerik Report Server：两条规则的判据都以端点路径为必要条件，
+	// 路径字面本身即足够的 AC gate（判据见 cve/telerik.go）。
+	"CVE-2024-4358": {"/startup/register"},
+	"CVE-2024-1800": {"/api/reportserver/report"},
 	// 以下 6 条此前落在 shouldScanRegisteredCVERuleAC 的 default: return true，
 	// 即没有任何前置门，每个请求都必跑 CheckFunc。needle 取各自 CheckFunc 所用
 	// 正则的**必要字面**（正则命中 ⇒ 该字面必在串中出现），因此只减少调用次数，

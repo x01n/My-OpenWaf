@@ -361,7 +361,7 @@ func fingerprintKeyFromBotAggregate(row fingerprintBotAggregate) fingerprintKey 
 // 以满足详情页与请求追踪视图的需要。
 var accessLogListColumns = []string{
 	"id", "created_at", "site_id", "request_id", "client_ip", "host", "path", "query_string", "method",
-	"status_code", "waf_action", "cache_state", "upstream", "user_agent", "request_body_truncated", "request_size",
+	"status_code", "waf_action", "cache_state", "upstream", "user_agent", "request_body_truncated", "response_body_truncated", "request_size",
 	"http_protocol", "upstream_http_protocol", "tls_version", "tls_sni", "tls_alpn", "tls_ja3", "tls_ja3_hash", "tls_ja4",
 	"tls_cipher_suites", "tls_extensions", "tls_curves", "tls_point_formats", "header_order",
 	"visitor_fusion_class", "visitor_fusion_score", "visitor_fusion_client_family", "visitor_fusion_ua_claim",

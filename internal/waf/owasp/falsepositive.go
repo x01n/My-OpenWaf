@@ -842,6 +842,74 @@ var reCmdHighConfidence = regexp.MustCompile(
 		`|\{\s*(cat|ls|id|whoami|echo|bash|sh|python|perl|ruby|wget|curl)\s*,` + // 花括号展开（cmd:012）
 		`)`)
 
+// reCmdScriptHost 匹配 Windows 脚本宿主与系统解释器调用。
+//
+// HFS、IIS 等 Windows 环境下的命令执行利用链普遍以 cscript/wscript/mshta
+// 落地执行脚本；这些程序名几乎不会出现在正常业务正文中，可作为长输入
+// 抑制分支的豁免依据。
+var reCmdScriptHost = regexp.MustCompile(
+	`(?i)\b(?:cscript|wscript|mshta|rundll32|regsvr32|powershell|pwsh)(?:\.exe)?\b`)
+
+// cmdWriteChainMinRedirects 是判定「echo 落盘写入链」所需的最少追加重定向次数。
+const cmdWriteChainMinRedirects = 2
+
+// isCmdWriteChain 判断长输入中是否存在 echo 追加写入文件的命令链。
+//
+// HFS 等 Windows HTTP 文件服务器的远程命令执行利用会用
+// 「& echo <内容> >>x.vbs」反复拼出脚本，再调用 cscript 执行；这类载荷
+// 长度普遍超过 200 字节，且脚本正文含 base64_decode 字样，会落入 cmd:001
+// 的长输入抑制分支。多次追加重定向是明确的落盘写入行为，与「长 Markdown
+// 或 JSON 正文中偶然出现命令词」的误报形态不同，故作为豁免判据。
+//
+// @param lower 已转为小写的归一化目标串。
+// @return 存在至少两次 >> 且含 echo 写入时为 true。
+func isCmdWriteChain(lower string) bool {
+	return strings.Count(lower, ">>") >= cmdWriteChainMinRedirects &&
+		strings.Contains(lower, "echo ")
+}
+
+// reCmd004Redirect 与 cmd:004 的检测正则保持同一形态，仅用于定位命中位置。
+// 两处必须同步：检测侧改动而此处不同步，会让上下文判定失效。
+var reCmd004Redirect = regexp.MustCompile(`(>>|>)\s*/(?:etc|tmp|var|root|home)/`)
+
+// reHTMLTagName 限定「标签名 + 可选属性」的形态，用于确认某个 `>` 是标签
+// 结束符而非 shell 重定向。属性值里允许出现除尖括号外的任意字符。
+var reHTMLTagName = regexp.MustCompile(`^/?(?:[A-Za-z][A-Za-z0-9:_.-]*)(?:\s[^<>]*)?$`)
+
+// cmdRedirectOnlyClosesHTMLTags 判断 cmd:004 的每一处命中是否都只是 HTML 标签
+// 的闭合尖括号。
+//
+// 路由器配置页、后台报表页会把系统路径直接写在标签之后，例如
+// `<td class="v">/etc/httpd/_tmp`；检测正则看到的字节序列与 `>/etc/` 完全
+// 相同，但语义是标签闭合，不构成输出重定向。判定要求：
+//  1. 命中不是 `>>`（追加重定向没有 HTML 对应形态）；
+//  2. 命中位置之前存在同级的 `<`，且二者之间符合标签名/属性文法；
+//  3. 所有命中都满足上述条件才抑制。
+//
+// @param s 待判定的归一化串
+// @return 全部命中均为标签闭合时为 true
+func cmdRedirectOnlyClosesHTMLTags(s string) bool {
+	locations := reCmd004Redirect.FindAllStringSubmatchIndex(s, -1)
+	if len(locations) == 0 {
+		return false
+	}
+	for _, loc := range locations {
+		// loc[2]:loc[3] 是捕获组 1（`>>` 或 `>`），loc[3]-1 是真正的 `>` 位置。
+		if s[loc[2]:loc[3]] != ">" {
+			return false
+		}
+		closeAt := loc[3] - 1
+		openAt := strings.LastIndexByte(s[:closeAt], '<')
+		if openAt < 0 {
+			return false
+		}
+		if !reHTMLTagName.MatchString(s[openAt+1 : closeAt]) {
+			return false
+		}
+	}
+	return true
+}
+
 // isCmdInjectionFalsePositive 抑制疑似误报的命令注入命中。
 func isCmdInjectionFalsePositive(normalized, ruleID string) bool {
 	switch ruleID {
@@ -859,7 +927,12 @@ func isCmdInjectionFalsePositive(normalized, ruleID string) bool {
 		// 产生两个扫描目标："echo"（键）与 "value"。键 "echo" 在查询串或表单体
 		// 分隔符带来的 '&' 之后会被当作命令 "echo" 命中。
 		// 除非匹配出现在明确的 shell 执行上下文中，否则抑制。
-		if len(normalized) > 200 && !reCmdHighConfidence.MatchString(normalized) {
+		if len(normalized) > 200 && (!cmdHighConfidencePossible(normalized) || !reCmdHighConfidence.MatchString(normalized)) {
+			// echo 落盘写入链与脚本宿主调用是比「命令词 + 分隔符」更强
+			// 的执行证据，不能因输入较长或含 base64 字样而放行。
+			if isCmdWriteChain(lower) || reCmdScriptHost.MatchString(normalized) {
+				return false
+			}
 			if strings.Contains(lower, "\\u00") || strings.Contains(lower, "base64") ||
 				strings.Contains(lower, "sessionid") || strings.Contains(lower, "\"type\"") ||
 				strings.Contains(lower, "subscribe") {
@@ -872,6 +945,12 @@ func isCmdInjectionFalsePositive(normalized, ruleID string) bool {
 		if len(trimmed) < 30 && !strings.ContainsAny(trimmed, ";|&`$>") {
 			return true
 		}
+	case "owasp:cmd:004": // 输出重定向到系统路径（score=4）
+		// 标签闭合符与重定向符同形；HTML 正文里 `<td class="v">/etc/...`
+		// 会被当成 `>/etc/`。只抑制「全部命中都是标签闭合」的目标。
+		if cmdRedirectOnlyClosesHTMLTags(normalized) {
+			return true
+		}
 	case "owasp:cmd:002": // 反引号命令替换（score=4）
 		lower := strings.ToLower(normalized)
 		if strings.Contains(lower, "protobuf") || strings.Contains(lower, "application/x-protobuf") {
@@ -880,7 +959,7 @@ func isCmdInjectionFalsePositive(normalized, ruleID string) bool {
 		if reBacktickInjectionCtx.MatchString(normalized) {
 			return false
 		}
-		if len(normalized) > 200 && !reCmdHighConfidence.MatchString(normalized) {
+		if len(normalized) > 200 && (!cmdHighConfidencePossible(normalized) || !reCmdHighConfidence.MatchString(normalized)) {
 
 			match := reCmd002Backtick.FindString(normalized)
 			if len(match) > 50 {
@@ -897,7 +976,7 @@ func isCmdInjectionFalsePositive(normalized, ruleID string) bool {
 		// 日志/分析端点的遥测载荷中。在良性请求上，它们可能连带触发 cmd:010
 		// （环境变量 + "python" 这类语言名）。
 		// 除非存在更高置信度的 shell 执行指示，否则抑制。
-		if !reCmdHighConfidence.MatchString(normalized) {
+		if !cmdHighConfidencePossible(normalized) || !reCmdHighConfidence.MatchString(normalized) {
 			return true
 		}
 	case "owasp:cmd:024": // 反引号 + 命令名（ping、curl、cat 等）
@@ -1290,6 +1369,44 @@ var reSQLi008AttackCtx = regexp.MustCompile(`(` +
 var rePathTravSensitive = regexp.MustCompile(
 	`(etc/passwd|etc/shadow|etc/hosts|/etc/|proc/self|/proc/|windows/system32|win\.ini|boot\.ini|cmd\.exe|/root/|/home/\w|\.env$|web\.xml|nginx\.conf|apache\.conf|web-inf|meta-inf|\.git/|\.svn/|\.htpasswd|\.aws/|\.ssh/|/bin/sh|/bin/bash|/bin/cat|/usr/bin|/var/log|/tmp/|/dev/)`)
 
+// rePathTravConfigTarget 检测路径遍历指向应用配置文件或凭据文件。
+//
+// 与 rePathTravSensitive 分开维护的原因：后者同时被 path_traversal:011 的
+// 双重编码分支使用，扩充它会连带放宽 011 的抑制面；应用配置文件名只作为
+// 001/004「连续上级目录」形态的补漏目标，不改变 011 语义。
+//
+// 收录依据是 datacon 全量语料上逐项统计的黑白样本数：conf/defaults.ini、
+// wp-config.php、config.php 的未拦截黑/白分别为 80/47、56/8、69/8；
+// 候选探针中 hello.php 命中黑 39/白 2、system-information 命中黑 4/白 0、
+// bare passwd 未拦截黑 15/白 0。对应 Grafana CVE-2021-43798、
+// WordPress 备份类插件任意文件读取、Linux 口令文件落点等真实利用形态。
+// 白侧命中集中在与黑样本完全相同的攻击载荷（语料标签噪声），无新增纯业务误报。
+var rePathTravConfigTarget = regexp.MustCompile(
+	`(conf/defaults\.ini|wp-config\.php|(?:^|[/\\.\-_])config\.php|(?:^|[/\\])web\.config` +
+		`|(?:^|[/\\])hello\.php|system-information|(?:^|[/\\])passwd` +
+		// 裸 etc 目录：任意文件读取端点把「穿越深度」与「目标文件名」
+		// 拆成两个参数时（working_dir=/../../.../etc&file=passwd），
+		// 单个目标都不含 etc/passwd 连续形态。此处只认 etc 作为独立
+		// 路径段，前后必须是分隔符、参数分隔符或串边界，避免
+		// etcetera、fetch 这类普通单词命中。
+		`|(?:^|[/\\=&])etc(?:$|[/\\&]))`)
+
+// isPathTravSensitiveTarget 判断遍历目标是否指向不可公开的系统或应用敏感文件。
+//
+// 只供 path_traversal:001/004 使用：这两条规则的命中语义是「连续上级目录」，
+// 仅当最终目标敏感时才构成攻击；011 的判定继续只依赖 rePathTravSensitive。
+//
+// @param normalized 归一化后的目标串。
+// @return 指向系统敏感文件或应用配置文件时为 true。
+func isPathTravSensitiveTarget(normalized string) bool {
+	// Check Point Gaia 门户的 aCSHELL/../../.../fwauth.NDB 形态：aCSHELL 是
+	// 设备 Shell 入口标记，其后必然跟穿越序列，属于不公开的设备凭据库路径
+	// （全量语料黑 56 / 白 0）。单独判据避免把任意 acshell 文本当成敏感目标。
+	return strings.Contains(normalized, "acshell/") ||
+		rePathTravSensitive.MatchString(normalized) ||
+		rePathTravConfigTarget.MatchString(normalized)
+}
+
 // reTautologyCapture 检测 "or 1=1"、"and 2=2" 这类布尔恒等式（两侧数字相同）。
 // Go regexp 不支持反向引用，故在此提取后手工比较。
 var reTautologyCapture = regexp.MustCompile(`\b(?:or|and)\s+(\d+)\s*=\s*(\d+)\b`)
@@ -1463,8 +1580,26 @@ func isSQLTokenChar(b byte) bool {
 
 func isPathTravFalsePositive(normalized, ruleID string) bool {
 	switch ruleID {
+	case "owasp:path_traversal:031":
+		// 搜索跳转拼接 URL：Google/AMP 的搜索结果被整段拷进路径，形成
+		// /&amp;sa=U&amp;ved=...&amp;usg=.../.env 这类形态。归一化后第一段
+		// 含 '&'，是查询串粘连而非目录名；真实的 /.env 探测第一段是普通
+		// 目录名（/test/.env、/backend/.env），不含 '&'。
+		//
+		// 只检查第一个路径段：'&' 在更深层或 query 里不影响一级目录语义，
+		// 放行面最小。CVE-2024-SENSFILE 的同源门必须同时存在——它按 uri 里的
+		// HTML 实体 &amp; 排除同类畸形 URL；两道门成对才有效，单独加本门时
+		// 这些请求仍被 SENSFILE 兜底拦截，净收益为 0。
+		//
+		// 经验门而非 RFC 语义：'&' 在 path segment 中合法，攻击者可以构造
+		// /a&b/.env 绕过本规则；该请求不含 &amp;，仍由 SENSFILE 拦截。
+		first := strings.TrimPrefix(normalized, "/")
+		if i := strings.IndexByte(first, '/'); i >= 0 {
+			first = first[:i]
+		}
+		return strings.Contains(first, "&")
 	case "owasp:path_traversal:001", "owasp:path_traversal:004":
-		return !rePathTravSensitive.MatchString(normalized)
+		return !isPathTravSensitiveTarget(normalized)
 	case "owasp:path_traversal:011":
 		if !strings.Contains(normalized, "%252e") {
 			return true
@@ -1709,6 +1844,118 @@ func isCRLFFalsePositive(normalized, ruleID string) bool {
 		// capability/fetch 受 \s+（空格）锚定不会命中有前缀的词。
 		if strings.Contains(lower, "rcpt to") &&
 			!strings.Contains(lower, " rcpt to") {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdHighConfidencePossible 判断 s 是否可能命中 reCmdHighConfidence。
+//
+// 它是 reCmdHighConfidence 的必要条件门：返回 false 时正则必不命中。
+// 覆盖依据是正则的八个分支各自要求下列构造之一：
+//   - [;|&] 之后（可隔空白）出现命令词，且词后为空白/分隔符/反引号/串尾；
+//   - 串首或分隔符之后的探测命令（id/uname/...）紧跟空白与分号；
+//   - IFS 变量、here-string（<<<）、ANSI-C 引用（$'）；
+//   - 重定向目标为 /etc、/tmp、/var、/root、/home；
+//   - 花括号展开的 {命令, 形态。
+//
+// 判定刻意宽于正则：空白集合多接受 \v，命令词后不校验正则的 '=' 排除项，
+// 因此门只会多放行、不会漏放行。门是纯线性字节扫描，而长输入上一次否定
+// 的正则调用需要数百微秒，故长度 >200 的目标先过门。
+//
+// IFS 分支与正则保持同一大小写（正则未加 (?i)，归一化目标已转小写，该
+// 分支本身不会命中），门不因此放行任何正则可能命中的串。
+//
+// @param s 归一化后的扫描目标。
+// @return 正则可能命中时为 true。
+func cmdHighConfidencePossible(s string) bool {
+	if strings.Contains(s, "IFS") || strings.Contains(s, "<<<") || strings.Contains(s, "$'") {
+		return true
+	}
+	if strings.Contains(s, ">") && (strings.Contains(s, "/etc/") || strings.Contains(s, "/tmp/") ||
+		strings.Contains(s, "/var/") || strings.Contains(s, "/root/") || strings.Contains(s, "/home/")) {
+		return true
+	}
+	if strings.Contains(s, "{") && strings.Contains(s, ",") {
+		return true
+	}
+	// [;|&]\s* + 命令词，或探测命令 + 分号。
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ';', '|', '&':
+			j := i + 1
+			for j < len(s) && isCmdInjectSpaceByte(s[j]) {
+				j++
+			}
+			if cmdHighConfidenceWordAt(s, j) {
+				return true
+			}
+		}
+	}
+	for _, w := range []string{"id", "uname", "whoami", "hostname", "ifconfig", "ipconfig"} {
+		for start := 0; start < len(s); {
+			idx := strings.Index(s[start:], w)
+			if idx < 0 {
+				break
+			}
+			idx += start
+			end := idx + len(w)
+			leftOK := idx == 0 || isCmdInjectBoundaryByte(s[idx-1])
+			if leftOK {
+				j := end
+				for j < len(s) && isCmdInjectSpaceByte(s[j]) {
+					j++
+				}
+				if j < len(s) && s[j] == ';' {
+					return true
+				}
+			}
+			start = idx + 1
+		}
+	}
+	return false
+}
+
+// isCmdInjectSpaceByte 判断 b 是否属于正则 \s 的等价（或更宽）空白集合。
+//
+// 比正则的 [\t\n\f\r ] 多接受垂直制表符 \v，宽于正则只会增加放行面，
+// 不会让门提前拒绝可能命中的目标。
+//
+// @param b 待判定字节。
+// @return 属于空白时为 true。
+func isCmdInjectSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r' || b == '\v'
+}
+
+// isCmdInjectBoundaryByte 判断 b 是否可作为命令词的右/左边界。
+//
+// 集合覆盖正则分支使用的 \s、';'、'|'、'&'；backtick 与串尾在调用点单独
+// 处理。宽于正则的边界只会让门多放行。
+//
+// @param b 待判定字节。
+// @return 属于边界字节时为 true。
+func isCmdInjectBoundaryByte(b byte) bool {
+	return isCmdInjectSpaceByte(b) || b == ';' || b == '|' || b == '&'
+}
+
+// cmdHighConfidenceWordAt 判断 s[i:] 是否以 reCmdHighConfidence 的命令词
+// 开头，且词后为边界、反引号或串尾。
+//
+// 该词表是正则前两个分支的字面量并集：第一个分支的 10 个命令词、第二个
+// 分支的 6 个探测命令，以及其余分支中可能以分隔符形式出现的词。词表只多
+// 不少，故不会挡住正则可能命中的任一命令词。
+//
+// @param s 归一化后的扫描目标。
+// @param i 候选起点。
+// @return 命中命令词且其后为合法边界时为 true。
+func cmdHighConfidenceWordAt(s string, i int) bool {
+	for _, w := range [...]string{"cat", "ls", "whoami", "uname", "pwd", "wget", "curl", "nc", "bash", "sh", "rm", "python", "perl", "ruby", "id", "echo", "ifconfig", "ipconfig", "hostname"} {
+		if i+len(w) > len(s) || s[i:i+len(w)] != w {
+			continue
+		}
+		j := i + len(w)
+		if j == len(s) || isCmdInjectBoundaryByte(s[j]) || s[j] == '`' {
 			return true
 		}
 	}

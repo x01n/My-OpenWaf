@@ -456,6 +456,27 @@ WAF 引擎在 WebSocket 帧层面复用同一套阶段链：`inspectWebSocketPay
 - [internal/core/pipeline/pool.go:20-60](file://internal/core/pipeline/pool.go#L20-L60)
 - [internal/waf/drop/drop.go:19-45](file://internal/waf/drop/drop.go#L19-L45)
 
+#### 帧协议合规校验
+
+隧道内每一帧在分发前先过 `frameProtocolViolation`：命中任意一项即记一条 `websocket protocol violation blocked` 审计日志并关闭两端连接，既不送检也不转发。判定只覆盖 RFC 6455 的强制要求，不引入可配策略，避免运维误配把违规帧放过去。
+
+| 违规原因 | 触发条件 | 依据 |
+|----------|----------|------|
+| `reserved_rsv_bits` | RSV2 / RSV3 置位 | RFC 6455 §5.2 |
+| `unexpected_rsv1` | 握手响应无 `Sec-WebSocket-Extensions` 时 RSV1 置位 | RFC 6455 §5.2 |
+| `unmasked_client_frame` | 客户端→服务端帧未掩码 | RFC 6455 §5.1 |
+| `masked_server_frame` | 服务端→客户端帧带掩码 | RFC 6455 §5.3 |
+| `reserved_data_opcode` / `reserved_control_opcode` | opcode 落在 0x3-0x7 / 0xB-0xF | RFC 6455 §5.2 |
+| `fragmented_control_frame` | 控制帧 FIN=0 | RFC 6455 §5.5 |
+| `oversized_control_frame` | 控制帧净荷 > 125 字节 | RFC 6455 §5.5 |
+
+RSV1 的判定口径是「未证明协商即放行」：`extensionsAbsent` 只在三种握手分支（h1 `ForwardWebSocket`、h2 扩展 CONNECT 桥接、h2c 直通）拿到上游 101 响应头后回填，为空才置 true。上游声明了任何扩展就按已协商处理，继续走 permessage-deflate 解压后送检，避免对不严格的上游实现误判而断开长连接。
+
+**章节来源**
+- [internal/dataplane/websocket_inspect.go:1090-1128](file://internal/dataplane/websocket_inspect.go#L1090-L1128)
+- [internal/dataplane/websocket.go:462-470](file://internal/dataplane/websocket.go#L462-L470)
+- [internal/dataplane/h2_websocket.go:311-320](file://internal/dataplane/h2_websocket.go#L311-L320)
+
 ### 性能优化策略
 
 系统采用了多种性能优化技术来确保 WebSocket 连接的高效运行：

@@ -8,6 +8,7 @@ import (
 
 	"My-OpenWaf/internal/appresource"
 	"My-OpenWaf/internal/imagery"
+	"My-OpenWaf/internal/netcfg"
 	"My-OpenWaf/internal/store"
 	"My-OpenWaf/internal/waf/dynamic"
 	"My-OpenWaf/internal/waf/iprep"
@@ -51,6 +52,11 @@ type SiteRuntime struct {
 	NetworkDefaults NetworkDefaults
 	TLSDefaults     TLSDefaults
 
+	// NetworkParams 是全局网络参数（QUIC/TCP）的快照拷贝，与
+	// Snapshot.NetworkParams 同值：上游 transport 池键与拨号器在只有
+	// SiteRuntime 的调用点直接读取，避免再开一条传参链路。
+	NetworkParams netcfg.Config
+
 	// 监听配置（已内嵌进 Site）
 	Bind      string
 	TLSConfig *tls.Config
@@ -78,6 +84,10 @@ type SiteRuntime struct {
 	// 站点级拦截页
 	BlockHTML   string
 	BlockStatus int
+
+	// ForwardingRules 是站点级路径转发规则的编译结果（按前缀长度降序）。
+	// 命中规则时数据面派生 SiteRuntime 覆盖上游并为上游路径剥离前缀。
+	ForwardingRules []ForwardingRule
 
 	// 站点级响应缓存
 	CacheEnabled    bool
@@ -266,6 +276,10 @@ type Snapshot struct {
 
 	// HTTP2 配置
 	HTTP2Config HTTP2Config
+
+	// NetworkParams 是全局网络参数（QUIC 传输参数与 TCP 调优），构建期从
+	// system_settings[network_params] 装载并归一化，随快照原子发布。
+	NetworkParams netcfg.Config
 
 	// HSTS
 	HSTSEnabled bool

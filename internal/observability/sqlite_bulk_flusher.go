@@ -555,12 +555,13 @@ func accessLogSpecValues(v any, created time.Time) []any {
 		createdAt, a.SiteID, a.RequestID, a.ClientIP, a.Host, a.Path, a.QueryString,
 		a.Method, a.StatusCode, a.WAFAction, a.CacheState, a.Upstream, a.UserAgent,
 		a.RequestHeaders, a.RequestBodyPreview, a.RequestBodyTruncated, a.RequestSize,
-		a.ResponseHeaders, a.HTTPProtocol, a.UpstreamHTTPProtocol,
+		a.ResponseHeaders, a.ResponseBodyPreview, a.ResponseBodyTruncated,
+		a.HTTPProtocol, a.UpstreamHTTPProtocol,
 		a.TLSVersion, a.TLSSNI, a.TLSALPN, a.TLSJA3, a.TLSJA3Hash, a.TLSJA4, a.FingerprintKey,
 		a.TLSCipherSuites, a.TLSExtensions, a.TLSCurves, a.TLSPointFormats, a.HeaderOrder,
 		a.VisitorFusionClass, a.VisitorFusionScore, a.VisitorFusionClientFamily,
 		a.VisitorFusionUAClaim, a.VisitorFusionConsistency, a.VisitorFusionEvidenceSufficient,
-		a.VisitorFusionReasons, a.ZeroRTT, a.UpstreamLatencyMs, a.ResponseSize,
+		a.VisitorFusionReasons, a.ZeroRTT, a.DetectionDegraded, a.UpstreamLatencyMs, a.ResponseSize,
 	}
 }
 

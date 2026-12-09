@@ -548,17 +548,21 @@ func init() {
 		Enabled:  true,
 		CheckFunc: func(uri, body, ua string, headers map[string]string) *CVEMatch {
 			if reRouterCGIPath.MatchString(uri) {
-				combined := uri + "\n" + body
-				if reRouterShellMeta.MatchString(combined) {
+				// 分别匹配 uri 与 body：拼接符本身不能参与元字符判定，
+				// 否则任何命中 CGI 前缀的请求都会被误判为命令注入。
+				uriMeta := reRouterShellMeta.MatchString(uri)
+				bodyMeta := reRouterShellMeta.MatchString(body)
+				sensitive := reRouterSensitiveCGI.MatchString(uri)
+				if uriMeta || bodyMeta || sensitive {
 					part := "body"
-					if reRouterShellMeta.MatchString(uri) {
+					if uriMeta || sensitive {
 						part = "url"
 					}
 					return &CVEMatch{
 						CVEID:       "CVE-2019-3929",
 						Category:    "cve_general",
 						Severity:    "critical",
-						Description: "Router CGI 端点包含 Shell 元字符注入",
+						Description: "Router CGI 端点包含 Shell 元字符注入或访问高危配置/文件端点",
 						MatchedPart: part,
 						Pattern:     "router-cmd-inject",
 						Action:      "drop",
@@ -768,6 +772,14 @@ func init() {
 			if isPackageManifestRequest(uri, headers) {
 				return nil
 			}
+			// 搜索跳转拼接 URL 的同源门，必须与 owasp:path_traversal:031 的
+			// 「第一段含 &」判定成对存在：/&amp;sa=U&amp;ved=.../.env 这类
+			// 路径是整段复制搜索结果所致，'&amp;' 是网页实体而非请求参数
+			// 分隔符，真实敏感文件探测不会出现。只放行 HTML 实体形态（小写
+			// 精确匹配），全大写实体与裸 '&' 仍按原判据拦截，避免扩大绕过面。
+			if strings.Contains(uri, "&amp;") {
+				return nil
+			}
 			if reSensitiveFile.MatchString(uri) {
 				return &CVEMatch{
 					CVEID:       "CVE-2024-SENSFILE",
@@ -871,11 +883,14 @@ var (
 	rePathTrav_win     = regexp.MustCompile(`(?i)\.\.\\`)
 	rePathTrav_win5c   = regexp.MustCompile(`(?i)\.\.%5[cC]`)
 	rePathTrav_null    = regexp.MustCompile(`(?i)\.\./%00`)
-	reCRLF_encoded     = regexp.MustCompile(`(?i)%0[dD]%0[aA]`)
-	reCRLF_raw         = regexp.MustCompile(`\r\n`)
-	reCRLF_header      = regexp.MustCompile(`(?i)%0[dD]%0[aA](Set-Cookie|Location|Content-Type):`)
-	reSmuggle_clte     = regexp.MustCompile(`(?i)transfer-encoding\s*:\s*chunked`)
-	reShellShock       = regexp.MustCompile(`(?i)\(\)\s*\{[^}]*\}\s*;`)
+	// reCRLF_header 只匹配「裸 CRLF + 响应头名/状态行」的响应头注入形态。
+	// 裸 \r\n 在 XML/SOAP/multipart 里是合法换行，不能单独作为注入判据；
+	// 无头名的 CRLF 一律不再命中。%0d%0a 编码的原始形态由
+	// CVE-2019-HEADER-INJECT 的 reHeaderInject 负责，解码后的头注入形态
+	// 仍由本规则覆盖，二者重叠仅限真实头注入载荷。
+	reCRLF_header  = regexp.MustCompile(`(?i)\r\n[ \t]*(?:HTTP/[0-9.]+|(?:Set-Cookie|Location|Content-Type|Content-Length|Content-Disposition|Refresh|WWW-Authenticate|Access-Control-Allow-Origin|X-[A-Za-z0-9-]+):)`)
+	reSmuggle_clte = regexp.MustCompile(`(?i)transfer-encoding\s*:\s*chunked`)
+	reShellShock   = regexp.MustCompile(`(?i)\(\)\s*\{[^}]*\}\s*;`)
 
 	// HTTP 请求头注入
 	reHeaderInject = regexp.MustCompile(`(?i)%0[dD]%0[aA]\s*(HTTP/|Content-|Location:|Set-Cookie)`)
@@ -968,8 +983,15 @@ var (
 	reXStreamXML     = regexp.MustCompile(`(?i)(?:<\?xml\s|<(?:map|list|set|object-stream|linked-hash-set|tree-set|sorted-set|java\.util|javax\.)\b)`)
 
 	// 路由器 OS 命令注入（CVE-2019-3929）
-	reRouterCGIPath   = regexp.MustCompile(`(?i)/(?:cgi-bin/|ping\.cgi|syscmd\.cgi|diagnostic\.cgi|test-cgi|shell\.cgi|command\.cgi|webcm|goform/|apply\.cgi|tmUnblock\.cgi|admin/config\.cgi|debug\.cgi|boardData\w*\.php|formLogin)`)
-	reRouterShellMeta = regexp.MustCompile("(?:[;|&]|\\$\\(|`|\\n|%0[aAdD]|%7[cC]|%3[bB])")
+	reRouterCGIPath = regexp.MustCompile(`(?i)/(?:cgi-bin/|ping\.cgi|syscmd\.cgi|diagnostic\.cgi|test-cgi|shell\.cgi|command\.cgi|webcm|goform/|apply\.cgi|tmUnblock\.cgi|admin/config\.cgi|debug\.cgi|boardData\w*\.php|formLogin)`)
+	// reRouterShellMeta 只保留真实 Shell 元字符与 URL 编码形态；裸换行不是
+	// 命令分隔符，且曾因 uri/body 拼接符是 "\n" 导致规则恒真，必须排除。
+	// "&" 同样排除：它是 URL/表单的参数分隔符，正常表单请求必然出现。
+	reRouterShellMeta = regexp.MustCompile("(?:[;|]|\\$\\(|`|%0[aAdD]|%7[cC]|%3[bB]|\\$\\{IFS\\})")
+	// reRouterSensitiveCGI 是路由器 CGI 高危端点（配置下载/文件读取/后门脚本/
+	// 未授权管理页）。只收录白侧语料零命中的路径；gw.cgi、formLogin、login.cgi
+	// 因白侧存在同形正常配置/登录请求，不纳入本判据。
+	reRouterSensitiveCGI = regexp.MustCompile(`(?i)/(?:cgi-bin/(?:DownloadCfg/RouterCfm\.cfg|nobody/Machine\.cgi|sc_mgr\.cgi|config\.exp|net_jpeg\.cgi|logoff\.cgi|luci/site_access/|ExportLogs\.sh|ExportSettings\.sh|manlist|cstecgi\.cgi|mainfunction\.cgi/apmcfgupload|operator/fileread|awstats/awredir\.pl|mt/mt-xmlrpc\.cgi|libagent\.cgi|jarrewrite\.sh|popen\.cgi|supervisor/Factory\.cgi)|goform/goform_get_cmd_process)`)
 
 	// Java 代码注入
 	reJavaCodeInject = regexp.MustCompile(`(?i)(?:Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec|new\s+ProcessBuilder|Class\s*\.\s*forName\s*\(|java\.lang\.reflect\.Method\s*\.\s*invoke|javax\.script\.ScriptEngine|\.getMethod\s*\(\s*["'](?:exec|invoke|forName|getRuntime)|java\.lang\.ProcessBuilder|ScriptEngineManager|\.newInstance\s*\(\s*\)|Unsafe\.getUnsafe|sun\.misc\.Unsafe)`)
@@ -992,7 +1014,7 @@ var (
 	reNoSQLInject = regexp.MustCompile(`(?i)(?:\{\s*["']?\$(?:gt|ne|regex|where|or|and|not|exists|elemMatch|nin|lt|gte|lte|in|type|size|all|mod)\b|\$(?:gt|ne|regex|where|or|and|not|exists|nin|lt|gte|lte|in)\s*[:\[{]|\[\s*\$(?:gt|ne|regex|where|or|and)\b|"\$(?:gt|ne|regex|where|or|and|not)"|\$where\s*:\s*["']?\s*(?:function|this\.)|\$regex\s*:\s*["']|(?:^|[&?])[\w.]*\[\$(?:gt|ne|regex|where)\])`)
 
 	// 敏感文件访问
-	reSensitiveFile = regexp.MustCompile(`(?i)(?:/\.env(?:\b|\.\w+|$)|/\.git/(?:config|HEAD|index|refs|objects|logs)|/\.gitignore|/\.htaccess|/\.htpasswd|/wp-config\.php(?:\.bak|\.old|\.swp|~)?|/web\.config|/database\.yml|/settings\.py|/application\.(?:properties|yml|yaml)|/etc/(?:passwd|shadow|hosts|my\.cnf|redis\.conf)|/\.DS_Store|/\.svn/entries|/\.svn/wc\.db|/\.idea/workspace\.xml|/\.vscode/settings\.json|/composer\.(?:json|lock)|/package\.json|/Gemfile(?:\.lock)?|/requirements\.txt|/Dockerfile|/docker-compose\.ya?ml|/\.aws/credentials|/\.ssh/(?:id_rsa|authorized_keys)|/\.bash_history|/\.mysql_history|/phpinfo\.php|/adminer\.php|/info\.php|/server-status|/server-info|/\.well-known/security\.txt|/backup\.(?:sql|zip|tar\.gz|bak)|/dump\.sql|/WEB-INF/web\.xml|/META-INF/MANIFEST\.MF)`)
+	reSensitiveFile = regexp.MustCompile(`(?i)(?:/\.env(?:\b|\.\w+|$)|/\.git/(?:config|HEAD|index|refs|objects|logs)|/\.gitignore|/\.htaccess|/\.htpasswd|/wp-config\.php(?:\.bak|\.old|\.swp|~)?|/web\.config|/database\.yml|/settings\.py|/application\.(?:properties|yml|yaml)|/etc/(?:passwd|shadow|hosts|my\.cnf|redis\.conf)|/\.DS_Store|/\.svn/entries|/\.svn/wc\.db|/\.idea/workspace\.xml|/\.vscode/settings\.json|/composer\.(?:json|lock)|/package\.json|/Gemfile(?:\.lock)?|/requirements\.txt|/Dockerfile|/docker-compose\.ya?ml|/\.aws/credentials|/\.ssh/(?:id_rsa|authorized_keys)|/\.bash_history|/\.mysql_history|^/(?:phpinfo|info)\.php(?:\?|$)|/adminer\.php|/server-status|/server-info|/\.well-known/security\.txt|/backup\.(?:sql|zip|tar\.gz|bak)|/dump\.sql|/WEB-INF/web\.xml|/META-INF/MANIFEST\.MF)`)
 
 	// URL 中的低严重性命令执行
 	reLowSeverityCmd = regexp.MustCompile(`(?i)(?:^|[&?=|;\x60\s])(?:whoami|(?:^|\b)id(?:\b|$)|uname(?:\s+-[a-z])?|hostname|ifconfig|ipconfig|systeminfo|net\s+user|cat\s+/etc/(?:passwd|shadow|hosts)|ls\s+-la|pwd|w(?:ho)?(?:\s|$)|env(?:\s|$)|set(?:\s|$)|printenv|curl\s+|wget\s+|nslookup\s+|dig\s+|traceroute\s+|ping\s+-[nc])\s*(?:[&;|)\x60]|%[0-9a-f]{2}|$)`)
@@ -1025,8 +1047,8 @@ func NewGeneralCVEDetector() *GeneralCVEDetector {
 		},
 		{
 			cveID: "CVE-2019-CRLF", severity: "medium",
-			description: "URL 参数或请求头中的 CRLF 注入",
-			patterns:    []*regexp.Regexp{reCRLF_encoded, reCRLF_raw, reCRLF_header},
+			description: "URL 参数或请求头中的响应头注入（CRLF + 响应头名）",
+			patterns:    []*regexp.Regexp{reCRLF_header},
 			target:      "all",
 		},
 		{
@@ -1272,7 +1294,7 @@ func requestTargetContainsSSRF(req *CVERequest, target string) bool {
 
 func requestTargetContainsCRLF(req *CVERequest, target string) bool {
 	// 字面形态必要条件门:目标(含解码形态)不含 \r\n 连环或 %0d%0a 编码形态时,
-	// reCRLF_encoded / reCRLF_raw / reCRLF_header 必不可能命中,直接省去正则。
+	// reCRLF_header 必不可能命中,直接省去正则。
 	// 该门是等价必要条件(只省无 CRLF 输入),不改变任何含 CRLF 载荷的判定。
 	if !requestTargetContainsAny(req, target, "%0d", "%0a", "\r", "\n") {
 		return false

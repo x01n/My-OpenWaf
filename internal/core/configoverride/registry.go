@@ -287,6 +287,16 @@ var registry = []Spec{
 		Description: "SQLite 默认路径所用的数据目录；引导参数。",
 	},
 	{
+		Key: "js_plugin_pool_size", Env: "MY_OPENWAF_JS_PLUGIN_POOL_SIZE", Group: GroupBootstrap, Kind: KindInt,
+		Scope: ScopeBootstrap, DefaultValue: int64(16), Min: 1, Max: 256, ParseEnv: parseIntPositive,
+		Description: "QuickJS 执行槽数量；每槽独立运行时与锁定 OS 线程，改值需重启。槽满时请求软等待一个脚本超时后按 failure_mode 跳过。",
+	},
+	{
+		Key: "lua_plugin_pool_size", Env: "MY_OPENWAF_LUA_PLUGIN_POOL_SIZE", Group: GroupBootstrap, Kind: KindInt,
+		Scope: ScopeBootstrap, DefaultValue: int64(0), Min: 0, Max: 256, ParseEnv: parseIntAny,
+		Description: "同时存活的 Lua 脚本状态机上限；0 表示不限制（历史行为）。状态机不可复用，每请求创建约 90KB，饱和时软等待一个脚本超时后跳过该次脚本判定。改值需重启。",
+	},
+	{
 		Key: "admin_bind", Env: "MY_OPENWAF_ADMIN_BIND", Group: GroupBootstrap, Kind: KindString,
 		Scope: ScopeBootstrap, DefaultValue: ":9443", ParseEnv: parseTrimmedString,
 		Description: "管理控制面监听地址；引导参数，监听器在启动期创建。",

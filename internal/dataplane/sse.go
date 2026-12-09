@@ -17,10 +17,27 @@ import (
 	"My-OpenWaf/internal/snapshot"
 )
 
-// ForwardSSE 把上游的 text/event-stream 响应流式转发给客户端。
+// ForwardSSE 把上游的流式响应转发给客户端。
+//
+// 入口由客户端的 Accept: text/event-stream 触发，但 Accept 只是偏好声明：
+// 上游完全可能返回 text/html 等普通响应。因此转发路径必须按**上游实际
+// Content-Type** 决策，而不是按客户端请求头：
+//   - 上游是事件流/行式流/MJPEG 等流式类型：逐块透传，保留实时语义；
+//   - 上游是普通响应：回到标准响应变换链，响应阶段 JS/Lua 脚本、动态保护
+//     与 HTML→Markdown 全部生效。
+//
+// 若按客户端 Accept 一律走逐块透传，攻击者只需加上 Accept: text/event-stream
+// 即可让任意 text/html 上游响应跳过全部响应侧防护。
 func ForwardSSE(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRuntime, base string, clientIP net.IP, origHost string) error {
 	transport, normalizedBase := proxytransport.UpstreamRoundTripperForBase(rt, base)
 	rawPath := string(c.Request.URI().RequestURI())
+	if forwardPath, ok := proxy.ForwardPath(c); ok {
+		// 路径转发规则命中：保留原始查询串，只替换发往上游的路径。
+		rawPath = forwardPath
+		if q := c.URI().QueryString(); len(q) > 0 {
+			rawPath += "?" + string(q)
+		}
+	}
 	full := strings.TrimRight(normalizedBase, "/") + rawPath
 
 	body := c.Request.Body()
@@ -56,6 +73,13 @@ func ForwardSSE(ctx context.Context, c *app.RequestContext, rt snapshot.SiteRunt
 		return err
 	}
 	proxytransport.SetUpstreamHTTPProtocol(c, resp.Proto)
+
+	// 按上游实际 Content-Type 决策：只有真正的流式响应才逐块透传，普通响应
+	// 回到标准响应变换链（响应脚本、动态保护、HTML→Markdown）。客户端声明的
+	// Accept 头不能决定这一点，否则请求方一个头即可绕过全部响应侧防护。
+	if !proxy.IsStreamingResponseContentType(resp.Header) {
+		return proxy.ForwardUpstreamResponseForSite(ctx, c, rt, resp, cancelUpstream, clientIP)
+	}
 
 	connTokens := parseConnectionTokens(resp.Header.Get("Connection"))
 	for k, vv := range resp.Header {

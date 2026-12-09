@@ -1,35 +1,30 @@
 package luaplugin
 
 import (
-	"net/url"
 	"strings"
 
 	lua "github.com/yuin/gopher-lua"
-	"golang.org/x/net/http/httpguts"
-)
 
-// parseQuery 解析查询串；供 safeMutationQuery 复用 net/url 的严格解析。
-func parseQuery(raw string) (url.Values, error) {
-	return url.ParseQuery(raw)
-}
+	"My-OpenWaf/internal/pluginenv"
+)
 
 /**
  * 请求/响应改写的资源上限。
  *
- * 与 jsplugin 的同名常量取同一组数值：两个引擎的能力边界应当一致，用户在
+ * 数值统一放在 internal/pluginenv：两个引擎的能力边界必须一致，用户在
  * 两者之间迁移脚本时不会因为某一边更严而踩坑。
  */
 const (
 	// maxMutationBodyBytes 限制脚本写入的请求体/响应体体积。
-	maxMutationBodyBytes = 16 * 1024
+	maxMutationBodyBytes = pluginenv.MaxMutationBodyBytes
 	// maxMutationStringBytes 限制改写字段（method/path/query）体积。
-	maxMutationStringBytes = 16 * 1024
+	maxMutationStringBytes = pluginenv.MaxMutationStringBytes
 	// maxMutationHeaders 限制单次改写增删的头数量。
-	maxMutationHeaders = 32
+	maxMutationHeaders = pluginenv.MaxMutationHeaders
 	// maxMutationHeaderNameBytes 限制头名体积。
-	maxMutationHeaderNameBytes = 256
+	maxMutationHeaderNameBytes = pluginenv.MaxMutationHeaderNameBytes
 	// maxMutationHeaderValueBytes 限制头值体积。
-	maxMutationHeaderValueBytes = 2048
+	maxMutationHeaderValueBytes = pluginenv.MaxMutationHeaderValueBytes
 )
 
 /**
@@ -47,7 +42,7 @@ func requestMutationFromTable(tbl *lua.LTable) *RequestMutation {
 	changed := false
 
 	if value, ok := luaStringField(tbl, "method"); ok {
-		if method := truncateString(strings.TrimSpace(value), maxMutationStringBytes); method != "" && isHTTPToken(method) {
+		if method := truncateString(strings.TrimSpace(value), maxMutationStringBytes); method != "" && pluginenv.IsHTTPToken(method) {
 			mutation.Method = &method
 			changed = true
 		}
@@ -93,7 +88,7 @@ func requestMutationFromTable(tbl *lua.LTable) *RequestMutation {
 /**
  * responseMutationFromTable 从脚本返回表的 response 子表解析响应改写。
  *
- * 与 request 子表对称：status_code / body / headers / delete_headers。
+ * 与 request 子表对称：status_code（别名 status）/ body / headers / delete_headers。
  */
 func responseMutationFromTable(tbl *lua.LTable) *ResponseMutation {
 	if tbl == nil {
@@ -102,19 +97,20 @@ func responseMutationFromTable(tbl *lua.LTable) *ResponseMutation {
 	mutation := &ResponseMutation{}
 	changed := false
 
-	if n, ok := tbl.RawGetString("status_code").(lua.LNumber); ok {
-		status := int(n)
-		if n == lua.LNumber(status) && status >= minDecisionStatusCode && status <= maxDecisionStatusCode {
-			mutation.StatusCode = status
-			changed = true
-		}
+	if status, ok := responseStatusCodeFromTable(tbl); ok {
+		mutation.StatusCode = status
+		changed = true
 	}
 	if value, ok := luaStringField(tbl, "body"); ok {
-		if !containsSensitiveDecisionText(value) {
-			body := truncateString(value, maxMutationBodyBytes)
-			mutation.Body = &body
-			changed = true
-		}
+		body := truncateString(value, maxMutationBodyBytes)
+		mutation.Body = &body
+		changed = true
+	} else if value, ok := luaStringField(tbl, "response_body"); ok {
+		// response_body 是 jsplugin 响应计划的别名（JS 侧折叠为 body）。子表
+		// 与它对齐，避免「同一个键在 JS 生效、在 Lua 静默无效」。
+		body := truncateString(value, maxMutationBodyBytes)
+		mutation.Body = &body
+		changed = true
 	}
 	// headers 与 set_headers 都接受：response 子表沿用 Decision 顶层的 headers
 	// 写法，同时兼容 jsplugin 的 set_headers。
@@ -122,7 +118,7 @@ func responseMutationFromTable(tbl *lua.LTable) *ResponseMutation {
 		mutation.SetHeaders = headers
 		changed = true
 	}
-	if deleted := headerNamesFromValue(tbl.RawGetString("delete_headers"), allowedDecisionHeader); len(deleted) > 0 {
+	if deleted := headerNamesFromValue(tbl.RawGetString("delete_headers"), allowedResponseHeader); len(deleted) > 0 {
 		mutation.DeleteHeaders = deleted
 		changed = true
 	}
@@ -143,6 +139,36 @@ func luaStringField(tbl *lua.LTable, key string) (string, bool) {
 }
 
 /**
+ * responseStatusCodeFromTable 解析响应子表声明的状态码。
+ *
+ * status_code 与 status 都接受：后者是 jsplugin 响应计划的规范键，用户在
+ * 两个引擎之间迁移脚本时不必记忆差异。status_code 优先，同时出现时不做
+ * 冲突报错——Lua 侧整体语义是「非法条目跳过」，与 request 子表的别名处理
+ * 保持一致。
+ *
+ * 只接受 100..999 的整数：小数会被 int 截断成另一个合法码，导致脚本的
+ * 笔误静默改变响应状态。
+ *
+ * @param tbl 脚本返回的 response 子表。
+ * @return 合法状态码与是否命中。
+ */
+func responseStatusCodeFromTable(tbl *lua.LTable) (int, bool) {
+	value := tbl.RawGetString("status_code")
+	if value == lua.LNil {
+		value = tbl.RawGetString("status")
+	}
+	n, ok := value.(lua.LNumber)
+	if !ok {
+		return 0, false
+	}
+	status := int(n)
+	if n != lua.LNumber(status) || status < minDecisionStatusCode || status > maxDecisionStatusCode {
+		return 0, false
+	}
+	return status, true
+}
+
+/**
  * requestHeadersFromTable 解析 request 子表的 set_headers / headers。
  *
  * 两个键名都接受：set_headers 是 jsplugin 的写法，headers 是 Lua 判定表顶层
@@ -151,7 +177,7 @@ func luaStringField(tbl *lua.LTable, key string) (string, bool) {
 func requestHeadersFromTable(tbl *lua.LTable) map[string]string {
 	for _, key := range []string{"set_headers", "headers"} {
 		if headers, ok := tbl.RawGetString(key).(*lua.LTable); ok {
-			if parsed := collectHeaders(headers, allowedRequestHeader, false); len(parsed) > 0 {
+			if parsed := collectHeaders(headers, allowedRequestHeader); len(parsed) > 0 {
 				return parsed
 			}
 		}
@@ -163,7 +189,7 @@ func requestHeadersFromTable(tbl *lua.LTable) map[string]string {
 func responseHeadersFromTable(tbl *lua.LTable) map[string]string {
 	for _, key := range []string{"headers", "set_headers"} {
 		if headers, ok := tbl.RawGetString(key).(*lua.LTable); ok {
-			if parsed := collectHeaders(headers, allowedDecisionHeader, true); len(parsed) > 0 {
+			if parsed := collectHeaders(headers, allowedResponseHeader); len(parsed) > 0 {
 				return parsed
 			}
 		}
@@ -174,10 +200,12 @@ func responseHeadersFromTable(tbl *lua.LTable) map[string]string {
 /**
  * collectHeaders 把 Lua 表收集为头映射。
  *
- * filter 决定哪些头名允许；redactText 为 true 时额外拒绝明显带认证秘密的值
- * （响应体会回给客户端，不能把 Authorization 之类的内容反射出去）。
+ * filter 决定哪些头名允许（请求侧与响应侧各一张保留头表）。头名必须是
+ * HTTP token，头值不得含控制字符：这两项与 jsplugin 的校验完全一致，
+ * 不靠内容嗅探决定是否丢弃——响应里出现 "cookie" 字样是正常的业务内容，
+ * 按文本匹配会把合法响应改写成残缺内容。
  */
-func collectHeaders(tbl *lua.LTable, filter func(string) bool, redactText bool) map[string]string {
+func collectHeaders(tbl *lua.LTable, filter func(string) bool) map[string]string {
 	if tbl == nil {
 		return nil
 	}
@@ -195,13 +223,10 @@ func collectHeaders(tbl *lua.LTable, filter func(string) bool, redactText bool) 
 		}
 		headerName := string(name)
 		headerValue := string(raw)
-		if !httpguts.ValidHeaderFieldName(headerName) || !filter(headerName) {
+		if !pluginenv.IsHTTPToken(headerName) || !filter(headerName) {
 			return
 		}
-		if strings.ContainsAny(headerValue, "\r\n") {
-			return
-		}
-		if redactText && containsSensitiveDecisionText(headerValue) {
+		if !pluginenv.IsValidHeaderValue(headerValue) {
 			return
 		}
 		headers[headerName] = truncateString(headerValue, maxMutationHeaderValueBytes)
@@ -285,7 +310,7 @@ func normalizeHeaderName(name string) (string, bool) {
 	if trimmed == "" || len(trimmed) > maxMutationHeaderNameBytes {
 		return "", false
 	}
-	if !httpguts.ValidHeaderFieldName(trimmed) {
+	if !pluginenv.IsHTTPToken(trimmed) {
 		return "", false
 	}
 	return trimmed, true
@@ -294,38 +319,34 @@ func normalizeHeaderName(name string) (string, bool) {
 /**
  * allowedRequestHeader 限制脚本能增删的请求头。
  *
- * 与 jsplugin 的 isForbiddenJSHeader 同一张表：Host 决定路由与站点匹配，
- * Content-Length 与 Transfer-Encoding 决定消息边界，逐跳头由传输层生成——
- * 脚本改动这些会破坏代理层的请求构造，而不是表达策略。
+ * 保留头表统一定义在 internal/pluginenv，与 jsplugin 共用：Host 决定路由
+ * 与站点匹配，Content-Length 与 Transfer-Encoding 决定消息边界，逐跳头由
+ * 传输层生成——脚本改动这些会破坏代理层的请求构造，而不是表达策略。
  */
 func allowedRequestHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
-		"te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization", "proxy-connection":
-		return false
-	default:
-		return true
-	}
+	return !pluginenv.IsForbiddenRequestHeader(name)
+}
+
+/**
+ * allowedResponseHeader 限制脚本能增删的响应头。
+ *
+ * 逐跳头与 Content-Length 由宿主生成；Set-Cookie / Location 等响应语义头
+ * 允许脚本设置，与 jsplugin 的响应阶段保持一致。
+ */
+func allowedResponseHeader(name string) bool {
+	return !pluginenv.IsForbiddenResponseHeader(name)
 }
 
 /**
  * safeMutationPath 校验脚本给出的新路径。
  *
- * 与 jsplugin 的 validateJSPath 同规则：必须是单个 / 开头的相对路径，不得携带
- * query、fragment、控制字符或绝对 URL，避免脚本把请求改写到本站之外。
+ * 与 jsplugin 的 validateJSPath 共用 pluginenv.IsValidMutationPath：必须是
+ * 单个 / 开头的相对路径，不得携带 query、fragment、控制字符或绝对 URL。
  */
 func safeMutationPath(raw string) (string, bool) {
 	path := truncateString(raw, maxMutationStringBytes)
-	if path == "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+	if !pluginenv.IsValidMutationPath(path) {
 		return "", false
-	}
-	if strings.ContainsAny(path, "?#\r\n") {
-		return "", false
-	}
-	for i := 0; i < len(path); i++ {
-		if path[i] < 0x20 || path[i] == 0x7f {
-			return "", false
-		}
 	}
 	return path, true
 }
@@ -333,30 +354,8 @@ func safeMutationPath(raw string) (string, bool) {
 // safeMutationQuery 校验脚本给出的新查询串。
 func safeMutationQuery(raw string) (string, bool) {
 	query := truncateString(raw, maxMutationStringBytes)
-	if strings.ContainsAny(query, "#\r\n") {
-		return "", false
-	}
-	if _, err := parseQuery(query); err != nil {
+	if !pluginenv.IsValidMutationQuery(query) {
 		return "", false
 	}
 	return query, true
-}
-
-// isHTTPToken 报告字符串是否是合法的 HTTP token（方法名、头名共用）。
-func isHTTPToken(value string) bool {
-	if value == "" {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		switch c {
-		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		default:
-			return false
-		}
-	}
-	return true
 }

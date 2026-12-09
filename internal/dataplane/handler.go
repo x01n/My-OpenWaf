@@ -114,6 +114,11 @@ func Handler(opts Options) app.HandlerFunc {
 		reqID := requestID
 		if opts.Metrics != nil {
 			opts.Metrics.RecordRequest()
+			// h3 的流计数在 h3 监听侧完成（那里能读到真实 QUIC 连接），
+			// 这里只补 h2；同一请求不能在两处各计一次。
+			if inboundMetricsProtocol(c) == "h2" {
+				opts.Metrics.RecordH2Stream()
+			}
 		}
 
 		var sn *snapshot.Snapshot
@@ -127,10 +132,16 @@ func Handler(opts Options) app.HandlerFunc {
 		}
 
 		if maxH := sn.HTTP2Config.MaxHeaderFields; maxH > 0 && c.Request.Header.Len() > maxH {
-			// 头字段超限仍要留下协议层审计行；早期身份解析只用于日志归属，不能驱动 WAF。
-			pages.WriteErrorPage(ctx, c, http.StatusRequestHeaderFieldsTooLarge, nil)
-			recordEarlyAccessLog(c, opts, requestID, http.StatusRequestHeaderFieldsTooLarge, "protocol_error")
-			return
+			// h3 回环请求带 15 个 X-OpenWaf-Internal-* 头，它们不来自客户端。
+			// 原始计数超限时再按客户端可见字段精确计一次：h3 下 86 个客户端
+			// 字段 + 15 个内部头不应被判 431，否则同一配置在 h3 与 h2 下不等价。
+			// 未超限的绝大多数请求在 Len() 比较处就返回，不付出遍历成本。
+			if externalRequestHeaderCount(c) > maxH {
+				// 头字段超限仍要留下协议层审计行；早期身份解析只用于日志归属，不能驱动 WAF。
+				pages.WriteErrorPage(ctx, c, http.StatusRequestHeaderFieldsTooLarge, nil)
+				recordEarlyAccessLog(c, opts, requestID, http.StatusRequestHeaderFieldsTooLarge, "protocol_error")
+				return
+			}
 		}
 
 		host := string(c.Host())
@@ -377,6 +388,10 @@ func Handler(opts Options) app.HandlerFunc {
 			tlsFingerprint, _ = tlsFingerprintFromContext(ctx)
 		}
 		reqCtx.TLS = tlsFingerprint
+		reqCtx.Protocol = reqInboundProtocol(c)
+		// 0-RTT 标记来自 h3 回环的内部头，已在 applyInternalHTTP3RequestMetadata
+		// 中写入上下文；脚本据此判断重放风险窗口。
+		reqCtx.ZeroRTT = isInternalHTTP3ZeroRTT(c)
 		populateRequestCtxHeaders(reqCtx, c)
 		// HeaderOrder 惰性化：主路径（有 reqCtx 的 record 调用点）不再于
 		// populate 后立即 Join 取址逃逸进 c.Set 缓存；第一条需要 HeaderOrder
@@ -404,7 +419,12 @@ func Handler(opts Options) app.HandlerFunc {
 		ContextWithJSResponseRuntime(c, jspluginEngineAsResponseExecutor(jsExecutor), sn.JSPlugins)
 		initialMethod, initialPath, initialRawQuery := method, path, rawQ
 		initialContentType := string(c.Request.Header.ContentType())
-		jsState, failedJSScript, jsErr := executeJSRequestStage(ctx, c, reqCtx, sn.JSPlugins, jsExecutor)
+		// 请求阶段的脚本环境必须与 Lua pre 看到的是同一份模型：站点、防护
+		// 开关、上游地址与 Geo/声誉都在这里一次填好。缺了这些字段，脚本仍然
+		// 能执行，但 env.protection / env.upstream 会静默变成零值，策略判断
+		// 会与实际生效配置脱节。
+		jsState, failedJSScript, jsErr := executeJSRequestStage(ctx, c, reqCtx, sn.JSPlugins, jsExecutor,
+			rules.BuildPluginEnv(reqCtx, &rt, effectiveProtection, opts.Engine.GeoResolver(), opts.Engine.IPReputation()))
 		jsRequestMutated := jsState.bodySet || jsState.method != initialMethod ||
 			jsState.path != initialPath || jsState.rawQuery != initialRawQuery ||
 			jsState.contentType != initialContentType
@@ -440,6 +460,13 @@ func Handler(opts Options) app.HandlerFunc {
 				HeaderOrder: reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }), TLSFingerprint: reqCtx.TLS,
 			})
 			return
+		}
+
+		// 粘性顺序声明独立于请求裁决：脚本给出终止动作时，下面的接管分支
+		// 会整体跳过内置管道，计划若不在此落库就会随短路丢失。没有声明时
+		// StickyPhaseOrder 只是一次尾部扫描，不产生存储读取。
+		if _, declared := reqCtx.StickyPhaseOrder(); declared {
+			opts.Engine.SyncScriptPlan(&rt, reqCtx)
 		}
 
 		// 请求阶段的 JavaScript 可能把请求改写到另一条受访问控制保护的路径。
@@ -523,27 +550,67 @@ func Handler(opts Options) app.HandlerFunc {
 		var result engine.ProcessResult
 		// 请求阶段脚本的裁决优先于内置管道：脚本已经明确给出了请求的最终
 		// 处置，再跑内置检测只会让更严重的检测结果盖掉脚本意图（例如脚本
-		// 对内部标记路由放行、内置 OWASP 又把它拦下）。observe 不是终止动作，
-		// 仍然进入管道，只作为 observe 命中记录。
-		if verdict, ok := jsState.Verdict(); ok && verdict.IsTerminal() {
-			result = engine.ProcessResult{Site: &rt, Action: verdict}
-		} else if shouldApplyErrorRateLimit(opts.Engine, *effectiveProtection, errorRateLimitKey) {
-			if errorRateLimitWhitelisted(opts.Engine, siteIPWhitelisted, clientIP) {
+		// 对内部标记路由放行、内置 OWASP 又把它拦下）。
+		//
+		// observe 不是终止动作，仍然进入管道，只作为 observe 命中记录；
+		// allow 是显式放行，属于脚本接管，必须短路内置检测——否则「脚本
+		// 先放行、内置再拦截」会让接管语义名存实亡。
+		scriptVerdict, hasScriptVerdict := jsState.Verdict()
+		scriptTakesOver := hasScriptVerdict &&
+			(scriptVerdict.IsTerminal() || scriptVerdict.Type == action.Allow)
+		if scriptTakesOver {
+			result = engine.ProcessResult{Site: &rt, Action: scriptVerdict}
+		} else if shouldApplyErrorRateLimit(opts.Engine, *effectiveProtection, errorRateLimitKey) &&
+			!errorRateLimitWhitelisted(opts.Engine, siteIPWhitelisted, clientIP) {
+			errorRateLimitResult := errorRateLimitAction(effectiveProtection.ErrorRateLimitAction)
+			if errorRateLimitResult.Type == action.Observe {
+				// observe 只表示“不按限流动作拦截”，不表示放弃检测：此前这里
+				// 直接 Pass 并跳过引擎，会让该 key 上的全部内置检测静默失效，
+				// 属于漏放。保留限流观察命中，同时照常执行检测。
 				result = opts.Engine.ProcessResolved(sn, &rt, reqCtx)
+				result.ObserveHits = append(result.ObserveHits, errorRateLimitResult)
 			} else {
-				errorRateLimitResult := errorRateLimitAction(effectiveProtection.ErrorRateLimitAction)
 				result = engine.ProcessResult{Site: &rt, Action: errorRateLimitResult}
-				if errorRateLimitResult.Type == action.Observe {
-					result.Action = action.Pass()
-					result.ObserveHits = []action.Result{errorRateLimitResult}
-				}
 			}
 		} else {
 			result = opts.Engine.ProcessResolved(sn, &rt, reqCtx)
 		}
+		// observe 裁决只留痕不接管：并入 ObserveHits，让脚本的观察意图进入
+		// 安全事件与访问日志。此前该裁决在非终止分支被静默丢弃，脚本只能
+		// 「看不见地观察」，与文档承诺不符。
+		if hasScriptVerdict && !scriptTakesOver {
+			result.ObserveHits = append(result.ObserveHits, scriptVerdict)
+		}
 		// Lua post 脚本的响应改写在此挂到请求上下文，由 proxy 的响应变换链
 		// 在响应体到手后应用；没有改写时不写入任何值。
 		ContextWithLuaResponseMutations(c, reqCtx.DrainResponseMutations())
+		// 响应阶段 Lua 运行时在同一挂载点接线：proxy 拿到上游响应后通过
+		// 查找函数取回执行器，因此执行器必须随请求上下文传递。没有
+		// response 阶段脚本时不挂载，proxy 侧查找返回 nil 并整体跳过。
+		luaEngine := opts.Engine.LuaPlugins()
+		luaResponseStage := luaEngine != nil && luaEngine.HasScripts(luaplugin.StageResponse)
+		// 响应阶段 JS 与 Lua 共用同一份统一环境：上游地址、Geo 与 IP 声誉
+		// 只有请求期能算出来，挂到请求上下文后 proxy 的响应变换器（JS 与
+		// Lua 两条链）都能读到；只有确实存在响应阶段脚本时才挂载，避免给
+		// 没有响应脚本的请求增加开销。
+		if luaResponseStage || hasJSResponseScripts(sn.JSPlugins, rt.Site.ID) {
+			responseEnv := responseStagePluginEnv(reqCtx, &rt, effectiveProtection,
+				opts.Engine.GeoResolver(), opts.Engine.IPReputation())
+			ContextWithPluginEnv(c, responseEnv)
+			// 内置判定同样只在存在响应阶段脚本时挂载：响应阶段在代理之后执行，
+			// 脚本按检测结论改写响应（observe 命中加标记头、命中拦截页替换正文）
+			// 时必须能读到结论；没有响应脚本时挂载只是多余开销。
+			ContextWithResponseStageVerdict(c, buildResponseStageVerdict(result))
+			// 响应侧脚本顺序：脚本用 order= / order! 声明，与请求阶段共用同一条
+			// skip_phases 通道；此处解析出响应阶段子集交给 proxy 重排管道槽位。
+			ContextWithResponsePhaseOrder(c,
+				resolveResponsePhaseOrder(reqCtx, opts.Engine, rt.PolicyID, rt.Site.ID))
+			if luaResponseStage {
+				ContextWithLuaResponseStageRuntime(c, luaEngine,
+					rules.WithPluginEnvStage(responseEnv, "response", "lua_response"),
+					opts.Log)
+			}
+		}
 
 		// Bot 评分日志经缓冲写入器落库。
 		if reqCtx.BotScoreResult != nil && opts.Writer != nil {
@@ -606,7 +673,13 @@ func Handler(opts Options) app.HandlerFunc {
 		}
 
 		for _, obs := range result.ObserveHits {
-			if opts.Metrics != nil {
+			// 复核放行事件与观察命中同走一条落库循环，但动作语义是放行
+			// 而非观察：Phase 标记复核来源，Action 因此输出 review_allow，
+			// 让前端日志与既有命中事件保持同构可筛。
+			obsAction := "observe"
+			if obs.Phase == engine.PhaseLuaReview || obs.Phase == engine.PhaseJSReview {
+				obsAction = "review_allow"
+			} else if opts.Metrics != nil {
 				opts.Metrics.RecordWAFObserve()
 				if obs.Phase == "owasp_default" {
 					opts.Metrics.RecordBuiltinHit()
@@ -618,7 +691,7 @@ func Handler(opts Options) app.HandlerFunc {
 					slog.String("rule_id", obs.RuleIDStr),
 					slog.Uint64("rule_id_num", uint64(obs.RuleID)),
 					slog.String("phase", obs.Phase),
-					slog.String("action", "observe"),
+					slog.String("action", obsAction),
 					slog.String("match", obs.MatchDesc),
 					slog.String("category", obs.Category),
 				)
@@ -635,7 +708,7 @@ func Handler(opts Options) app.HandlerFunc {
 					RuleID:    obs.RuleID,
 					RuleIDStr: obs.RuleIDStr,
 					Phase:     obs.Phase,
-					Action:    "observe",
+					Action:    obsAction,
 					Category:  obs.Category,
 					MatchDesc: obs.MatchDesc,
 				})
@@ -766,6 +839,16 @@ func Handler(opts Options) app.HandlerFunc {
 						slog.String("phase", result.Action.Phase),
 						slog.String("protocol", dropGuard.ProtocolName()),
 					)
+				} else if opts.Metrics != nil && dropGuard.StreamResetIssued() {
+					// 只有真正发出流级复位才计入 RST 指标；回落成关闭底层
+					// 连接的路径单独可观测（drop-abort-unavailable 日志），
+					// 混在同一个 counter 里会掩盖协议栈退化。
+					switch dropGuard.ProtocolName() {
+					case "h3":
+						opts.Metrics.RecordH3StreamReset()
+					case "h2", "h2c", "http/2.0", "http/2":
+						opts.Metrics.RecordH2StreamReset()
+					}
 				}
 				if opts.Writer != nil {
 					recordSecurityEvent(c, opts, store.SecurityEvent{
@@ -983,6 +1066,24 @@ func Handler(opts Options) app.HandlerFunc {
 			return
 		}
 
+		// 请求阶段脚本显式放行并自带响应内容时，由脚本直接完成响应：allow 不是
+		// 终止动作，继续走上游会把声明的 status_code / response_body / 头全部
+		// 丢弃，脚本无法“接管后放行”。裸 allow 不受影响，仍然代理到上游。
+		if scriptAllowServesLocalResponse(result.Action) {
+			statusCode := writeScriptLocalResponse(c, result.Action)
+			scrubResponseHopByHopHeaders(c)
+			logAccess(accessLog, reqID, method, path, host, statusCode, "script_allow")
+			recordAccessLog(c, opts, accessLogInfo{
+				SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host,
+				Path: path, QueryString: rawQ, Method: method, UserAgent: ua,
+				StatusCode: statusCode, WAFAction: "script_allow", CacheState: "bypass",
+				HeaderOrder:    reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }),
+				TLSFingerprint: reqCtx.TLS,
+			})
+			tryRecordAppRouteResource(c, opts, &rt, sn, reqCtx, clientIP, statusCode, true, c.Response.BodyBytes(), nil)
+			return
+		}
+
 		if challengePassed {
 			cookie := challenge.BuildChallengePassCookieWithClaims(challenge.ChallengePassClaims{Host: host, ClientIP: clientIP, UserAgent: challengeIdentityUA, SiteID: rt.Site.ID, Bind: bind}, rt.Site.TLSEnabled, time.Now(), challengePassTTL(sn.Protection))
 			c.Response.Header.Add("Set-Cookie", cookie)
@@ -1010,8 +1111,12 @@ func Handler(opts Options) app.HandlerFunc {
 
 		// Lua pre 脚本的请求改写在此写回真实请求：管道的其余阶段已经看到改写后的
 		// 请求，代理与日志同样应当看到同一份视图。与 JS 请求改写共用 applyJSMutationPlan，
-		// 两条路径的校验与写回语义完全一致；失败时放弃改写而不是中断请求（脚本笔误
-		// 不应让站点不可用）。
+		// 两条路径的校验与写回语义完全一致。
+		//
+		// 写回失败不能只告警：管道已经基于改写后的请求完成判定，而转发仍是
+		// 原始请求，检测视图与转发视图就此分裂。脚本把恶意路径改写成安全
+		// 路径时，这等价于放行恶意请求。改写无法落地就只能拒绝，不允许用
+		// 一份与检测视图不一致的请求访问上游。
 		if luaMutation, ok := reqCtx.DrainRequestMutation(); ok {
 			plan := pipelineMutationToJSPlan(luaMutation)
 			if _, err := applyJSMutationPlan(c, reqCtx, jsRequestState{
@@ -1024,14 +1129,42 @@ func Handler(opts Options) app.HandlerFunc {
 				secLog.Warn("lua request mutation could not be applied",
 					slog.String("request_id", reqID),
 					slog.String("error", err.Error()))
-			} else {
-				method = reqCtx.Method
-				path = reqCtx.Path
-				rawQ = reqCtx.RawQuery
-				ua = reqCtx.UserAgent
-				contentType = reqCtx.ContentType
-				body = reqCtx.Body
+				if opts.Metrics != nil {
+					opts.Metrics.RecordWAFBlock()
+				}
+				recordSecurityEvent(c, opts, store.SecurityEvent{
+					SiteID:    rt.Site.ID,
+					RequestID: reqID,
+					ClientIP:  cipStr,
+					Host:      host,
+					Path:      path,
+					Method:    method,
+					UserAgent: ua,
+					RuleIDStr: "script.request_writeback_failed",
+					RuleName:  "请求阶段脚本改写写回失败",
+					RuleDesc:  "脚本改写无法落地，检测视图与转发视图将分裂，按拒绝处理",
+					Phase:     "lua_pre",
+					Action:    "intercept",
+					Category:  "script",
+					MatchDesc: err.Error(),
+				})
+				pages.WriteErrorPage(ctx, c, http.StatusInternalServerError, siteErrorPage(result.Site, http.StatusInternalServerError))
+				logAccess(accessLog, reqID, method, path, host, http.StatusInternalServerError, "intercept")
+				recordAccessLog(c, opts, accessLogInfo{
+					SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host,
+					Path: path, QueryString: rawQ, Method: method, UserAgent: ua,
+					StatusCode: http.StatusInternalServerError, WAFAction: "intercept", CacheState: "bypass",
+					HeaderOrder:    reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }),
+					TLSFingerprint: reqCtx.TLS,
+				})
+				return
 			}
+			method = reqCtx.Method
+			path = reqCtx.Path
+			rawQ = reqCtx.RawQuery
+			ua = reqCtx.UserAgent
+			contentType = reqCtx.ContentType
+			body = reqCtx.Body
 		}
 
 		// 客户端请求体流在请求体快照被完整预取之前就提前结束的话，放弃
@@ -1056,7 +1189,10 @@ func Handler(opts Options) app.HandlerFunc {
 			}
 		}
 
-		base, ok := pickUpstream(result.Site.UpstreamURLs, opts.Upstreams, func(n uint32) uint32 {
+		// 站点路径转发规则命中时会就地覆盖 forwardRt 的上游级配置（Host/TLS/mTLS），
+		// 并把剥离前缀后的路径写入请求上下文供转发层使用；未命中时等价于原逻辑。
+		forwardRt := *result.Site
+		base, ok := pickForwardingUpstream(c, &forwardRt, path, opts.Upstreams, func(n uint32) uint32 {
 			return (rr.Add(1) - 1) % n
 		})
 		if !ok {
@@ -1079,33 +1215,167 @@ func Handler(opts Options) app.HandlerFunc {
 		// 扩展 CONNECT 桥接（RFC 8441）在进入 switch 前注册入站流端点；
 		// 本函数对非扩展 CONNECT 请求为空操作。
 		registerH2WSInboundStream(c)
+		// WS 帧检测状态：主请求管道已完整执行过的检测状态 + 帧级终止命中
+		// 的审计事件回调（Writer 缺位时只保留日志与指标口径）。
+		wsState := wsFrameDetectionStateFromRequestCtx(reqCtx)
+		if opts.Writer != nil {
+			wsState.onBlockEvent = func(direction wsDirection, opcode byte, size int, hit action.Result) {
+				recordSecurityEvent(c, opts, wsBlockEventSecurityEvent(*result.Site, reqID, cipStr, host, path, method, ua, direction, opcode, size, hit))
+			}
+		}
+		// WebSocket 握手 Origin 白名单校验：默认未启用（向后兼容）。
+		// 启用时必须在写回 101 与开始流式转发之前完成，拒绝即返回 403。
+		rejectWebSocketOrigin := func(check wsOriginCheckResult) {
+			secLog.Warn("websocket handshake origin rejected",
+				slog.String("request_id", reqID),
+				slog.String("reason", check.Reason),
+				slog.String("detail", check.Detail),
+			)
+			if opts.Writer != nil {
+				recordSecurityEvent(c, opts, store.SecurityEvent{
+					SiteID:    rt.Site.ID,
+					RequestID: reqID,
+					ClientIP:  cipStr,
+					Host:      host,
+					Path:      path,
+					Method:    method,
+					UserAgent: ua,
+					RuleIDStr: "websocket.handshake.origin_rejected",
+					RuleName:  "WebSocket Origin 白名单校验",
+					Phase:     "ws_handshake",
+					Action:    "intercept",
+					Category:  "protocol_violation",
+					MatchDesc: "websocket handshake rejected: reason=" + check.Reason,
+				})
+			}
+			pages.WriteErrorPage(ctx, c, http.StatusForbidden, siteErrorPage(result.Site, http.StatusForbidden))
+			if opts.Metrics != nil {
+				opts.Metrics.RecordStatus(http.StatusForbidden)
+				opts.Metrics.RecordWAFBlock()
+			}
+			logAccess(accessLog, reqID, method, path, host, http.StatusForbidden, "intercept")
+			recordAccessLog(c, opts, accessLogInfo{
+				SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host,
+				Path: path, QueryString: rawQ, Method: method, UserAgent: ua,
+				StatusCode: http.StatusForbidden, WAFAction: "intercept", CacheState: "bypass",
+				HeaderOrder:    reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }),
+				TLSFingerprint: reqCtx.TLS,
+			})
+		}
+		// rejectWebSocketCapacity 是容量保护而不是安全裁决：配额耗尽时只拒绝
+		// 新握手，不写 SecurityEvent、不记 WAF block，否则运维视角会把限流
+		// 误判成攻击拦截。503 与独立指标让「容量已满」和「上游故障」可区分。
+		rejectWebSocketCapacity := func() {
+			secLog.Warn("websocket handshake rejected: tunnel limit reached",
+				slog.String("request_id", reqID),
+				slog.String("client_ip", cipStr),
+				slog.Int("limit", rt.NetworkParams.TCP.MaxWebSocketConnections),
+			)
+			if opts.Metrics != nil {
+				opts.Metrics.RecordStatus(http.StatusServiceUnavailable)
+				opts.Metrics.RecordWebSocketConnectionRejected()
+			}
+			pages.WriteErrorPage(ctx, c, http.StatusServiceUnavailable, siteErrorPage(result.Site, http.StatusServiceUnavailable))
+			logAccess(accessLog, reqID, method, path, host, http.StatusServiceUnavailable, "ws_tunnel_limit")
+			recordAccessLog(c, opts, accessLogInfo{
+				SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host,
+				Path: path, QueryString: rawQ, Method: method, UserAgent: ua,
+				StatusCode: http.StatusServiceUnavailable, WAFAction: "ws_tunnel_limit", CacheState: "bypass",
+				HeaderOrder:    reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }),
+				TLSFingerprint: reqCtx.TLS,
+			})
+		}
 		switch {
 		case IsH2ExtendedWebSocketConnect(c):
 			// RFC 8441 扩展 CONNECT（CONNECT + :protocol 伪头）：
 			// h2c 上游走帧层直通，其余走 h1 握手桥。
-			upstreamErr = ForwardH2ExtendedConnectWebSocket(ctx, reqID, c, *result.Site, base, clientIP, opts.Engine)
+			// 配额在分派处占用，defer 覆盖两条桥接路径的整条隧道生命周期。
+			if !acquireWebSocketTunnel(rt.NetworkParams.TCP.MaxWebSocketConnections) {
+				rejectWebSocketCapacity()
+				return
+			}
+			defer releaseWebSocketTunnel()
+			// Origin 校验与 h1 升级同口径：扩展 CONNECT 同样是浏览器可发起的
+			// WebSocket 握手，缺少该校验会成为绕过路径。
+			if origin := checkWebSocketOrigin(c, forwardRt); !origin.Allowed() {
+				rejectWebSocketOrigin(origin)
+				return
+			}
+			upstreamErr = ForwardH2ExtendedConnectWebSocket(ctx, reqID, c, forwardRt, base, clientIP, opts.Engine, opts.Metrics, wsState)
 		case IsWebSocketUpgrade(c):
-			upstreamErr = ForwardWebSocket(ctx, reqID, c, *result.Site, base, clientIP, opts.Engine)
+			// h3 客户端的 WS 请求经回环 h1 升级进入本分支，与 h1/h2 共用
+			// 同一进程级配额，不需要第三条计数链路。
+			if !acquireWebSocketTunnel(rt.NetworkParams.TCP.MaxWebSocketConnections) {
+				rejectWebSocketCapacity()
+				return
+			}
+			defer releaseWebSocketTunnel()
+			// 握手头畸形检查：Key/Version 缺失或畸形、重复头、Upgrade 与
+			// 请求体头并存、代理头注入等解析差异面在进入上游之前 400 拒绝；
+			// 合规浏览器握手全部放行。检查只针对 h1 升级；h2 扩展 CONNECT
+			// 没有 Sec-WebSocket-* 头，由上一分支独立处理。
+			if handshake := validateWebSocketHandshakeHeaders(c); handshake.Reason != "" {
+				secLog.Warn("websocket handshake rejected",
+					slog.String("request_id", reqID),
+					slog.String("reason", handshake.Reason),
+					slog.String("detail", handshake.Detail),
+				)
+				if opts.Writer != nil {
+					recordSecurityEvent(c, opts, store.SecurityEvent{
+						SiteID:    rt.Site.ID,
+						RequestID: reqID,
+						ClientIP:  cipStr,
+						Host:      host,
+						Path:      path,
+						Method:    method,
+						UserAgent: ua,
+						RuleIDStr: "websocket.handshake.malformed",
+						RuleName:  "WebSocket 握手头检查",
+						Phase:     "ws_handshake",
+						Action:    "intercept",
+						Category:  "protocol_violation",
+						MatchDesc: "websocket handshake rejected: reason=" + handshake.Reason,
+					})
+				}
+				pages.WriteErrorPage(ctx, c, http.StatusBadRequest, siteErrorPage(result.Site, http.StatusBadRequest))
+				if opts.Metrics != nil {
+					opts.Metrics.RecordStatus(http.StatusBadRequest)
+				}
+				logAccess(accessLog, reqID, method, path, host, http.StatusBadRequest, "intercept")
+				recordAccessLog(c, opts, accessLogInfo{
+					SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host,
+					Path: path, QueryString: rawQ, Method: method, UserAgent: ua,
+					StatusCode: http.StatusBadRequest, WAFAction: "intercept", CacheState: "bypass",
+					HeaderOrder:    reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }),
+					TLSFingerprint: reqCtx.TLS,
+				})
+				return
+			}
+			if origin := checkWebSocketOrigin(c, forwardRt); !origin.Allowed() {
+				rejectWebSocketOrigin(origin)
+				return
+			}
+			upstreamErr = ForwardWebSocket(ctx, reqID, c, forwardRt, base, clientIP, opts.Engine, opts.Metrics, wsState)
 		case IsSSERequest(c):
-			upstreamErr = ForwardSSE(ctx, c, *result.Site, base, clientIP, host)
+			upstreamErr = ForwardSSE(ctx, c, forwardRt, base, clientIP, host)
 		case recordResponseBody:
 			// 解码后的缓冲上限与动态保护变换所用的一致，使压缩过的
 			// 上游响应体无法撑出无限内存增长。超限的响应保留一段
 			// 可读的剩余内容，不做变换直接流式转发。
-			bufferedResp, upstreamErr = proxy.FetchHTTPForAppRouteCapture(ctx, c, *result.Site, base, clientIP, host)
+			bufferedResp, upstreamErr = proxy.FetchHTTPForAppRouteCapture(ctx, c, forwardRt, base, clientIP, host)
 			if upstreamErr == nil {
-				upstreamErr = proxy.ForwardCapturedResponseForSiteWithClientIP(ctx, c, bufferedResp, *result.Site, clientIP)
+				upstreamErr = proxy.ForwardCapturedResponseForSiteWithClientIP(ctx, c, bufferedResp, forwardRt, clientIP)
 			}
 		default:
 			cacheKey, ttl, staleIfError := "", int64(0), int64(0)
 			if opts.ResponseCache != nil {
-				cacheKey, ttl, staleIfError = proxy.SiteCacheEligibleWithStale(*result.Site, c)
+				cacheKey, ttl, staleIfError = proxy.SiteCacheEligibleWithStale(forwardRt, c)
 			}
 			if cacheKey == "" || hasConditionalOrRangeHeaders(c) {
 				if isInternalHTTP3Request(c) && !c.Request.IsBodyStream() {
-					upstreamErr = proxy.ForwardHTTPPreserveRequestBodyOnCancel(ctx, c, *result.Site, base, clientIP, host)
+					upstreamErr = proxy.ForwardHTTPPreserveRequestBodyOnCancel(ctx, c, forwardRt, base, clientIP, host)
 				} else {
-					upstreamErr = proxy.ForwardHTTP(ctx, c, *result.Site, base, clientIP, host)
+					upstreamErr = proxy.ForwardHTTP(ctx, c, forwardRt, base, clientIP, host)
 				}
 				break
 			}
@@ -1118,7 +1388,7 @@ func Handler(opts Options) app.HandlerFunc {
 			// 保留它到回源失败分支，再由 generation 重查决定是否可回放。
 			if staleEntry == nil {
 				if entry := opts.ResponseCache.Get(cacheKey); entry != nil {
-					proxy.WriteCachedResponseForSiteWithClientIP(c, method, entry, *result.Site, clientIP)
+					proxy.WriteCachedResponseForSiteWithClientIP(c, method, entry, forwardRt, clientIP)
 					cacheState = "hit"
 					break
 				}
@@ -1135,7 +1405,7 @@ func Handler(opts Options) app.HandlerFunc {
 				// 等待 leader 后只查新鲜条目。不能调用 Get：它会删除
 				// 过期备份，导致 leader 的 stale-if-error 回退失效。
 				if entry := opts.ResponseCache.LookupFreshIfGeneration(opts.ResponseCache.Generation(), cacheKey); entry != nil {
-					proxy.WriteCachedResponseForSiteWithClientIP(c, method, entry, *result.Site, clientIP)
+					proxy.WriteCachedResponseForSiteWithClientIP(c, method, entry, forwardRt, clientIP)
 					cacheState = "hit"
 					break
 				}
@@ -1144,12 +1414,12 @@ func Handler(opts Options) app.HandlerFunc {
 			// 必须赋值给外层 bufferedResp：switch 之后的 tryRecordAppRouteResource
 			// 依赖它取上游原始响应头；用 := 会遮蔽外层变量，使该记录退化为本进程响应头。
 			var err error
-			bufferedResp, err = proxy.FetchHTTPForCache(ctx, c, *result.Site, base, clientIP, host, opts.ResponseCache.MaxEntryBodySize())
+			bufferedResp, err = proxy.FetchHTTPForCache(ctx, c, forwardRt, base, clientIP, host, opts.ResponseCache.MaxEntryBodySize())
 			if err != nil {
 				// 重新检查 generation，避免缓存清理/unsafe 失效发生在
 				// BeginFill 等待或上游请求期间后仍然回放旧内容。
 				if staleEntry := opts.ResponseCache.LookupStaleIfGeneration(staleGeneration, cacheKey, staleIfError); staleEntry != nil {
-					proxy.WriteCachedResponseForSiteWithClientIP(c, method, staleEntry, *result.Site, clientIP)
+					proxy.WriteCachedResponseForSiteWithClientIP(c, method, staleEntry, forwardRt, clientIP)
 					cacheState = "stale"
 					break
 				}
@@ -1157,7 +1427,7 @@ func Handler(opts Options) app.HandlerFunc {
 				break
 			}
 			if bufferedResp.HasRemainingBody() {
-				upstreamErr = proxy.ForwardCapturedResponseForSiteWithClientIP(ctx, c, bufferedResp, *result.Site, clientIP)
+				upstreamErr = proxy.ForwardCapturedResponseForSiteWithClientIP(ctx, c, bufferedResp, forwardRt, clientIP)
 				break
 			}
 			if proxy.ShouldCacheHTTPResponse(method, bufferedResp) {
@@ -1166,18 +1436,92 @@ func Handler(opts Options) app.HandlerFunc {
 					opts.ResponseCache.SetForSiteIfGeneration(cacheGeneration, rt.Site.ID, proxy.RuleMatchKey(c), cacheKey, bufferedResp.StatusCode, bufferedResp.ContentType, bufferedResp.Body, cacheTTL, proxy.SanitizeHeadersForEdgeCache(bufferedResp.Header))
 				}
 			}
-			proxy.ForwardBufferedResponseForSiteWithClientIP(c, bufferedResp, *result.Site, clientIP)
+			proxy.ForwardBufferedResponseForSiteWithClientIP(c, bufferedResp, forwardRt, clientIP)
 		}
 		upstreamLatencyMs := time.Since(upstreamStart).Milliseconds()
 		responseSize := int64(0)
+		// 响应阶段脚本的阻断报告只读一次：后面的空体兜底与本函数末尾的
+		// 审计都要用它，而 Take 是「读后清除」语义，重复读取会拿到空值。
+		blockReport, responseBlocked := proxy.TakeResponseBlockReport(c)
 		if opts.Upstreams != nil {
 			opts.Upstreams.Mark(base, upstreamErr)
 		}
 
 		// 任何已发出的非安全方法都可能在上游产生副作用，即使上游返回
 		// 4xx/5xx 或连接中途失败；按路径清理缓存，避免继续提供旧内容。
-		if opts.ResponseCache != nil && isUnsafeRequestMethod(method) {
+		//
+		// 响应阶段的阻断与挑战同样必须清理：缓存写入发生在上游响应送达时，
+		// 早于脚本裁决；若不清除，被裁决的那份响应会留在缓存里并被后续请求
+		// 直接回放，使这次裁决只对当前请求生效。
+		if opts.ResponseCache != nil && (isUnsafeRequestMethod(method) || responseBlocked) {
 			opts.ResponseCache.PurgeSiteTarget(rt.Site.ID, proxy.RuleMatchKey(c))
+		}
+		// 上游 101 的 Sec-WebSocket-Accept 与本次握手 key 不符：拒绝中继并
+		// 与请求侧握手检查同口径补写审计，避免把帧流接到错误对端时失声。
+		if reject := wsUpstreamHandshakeRejection(upstreamErr); reject != nil {
+			secLog.Warn("websocket upstream handshake rejected",
+				slog.String("request_id", reqID),
+				slog.String("reason", reject.Check.Reason),
+				slog.String("detail", reject.Check.Detail),
+			)
+			if opts.Writer != nil {
+				recordSecurityEvent(c, opts, store.SecurityEvent{
+					SiteID:    rt.Site.ID,
+					RequestID: reqID,
+					ClientIP:  cipStr,
+					Host:      host,
+					Path:      path,
+					Method:    method,
+					UserAgent: ua,
+					RuleIDStr: "websocket.upstream.handshake",
+					RuleName:  "WebSocket 上游握手校验",
+					RuleDesc:  "上游 101 响应的 Sec-WebSocket-Accept 与本次握手 key 不匹配",
+					Phase:     "ws_handshake",
+					Action:    "intercept",
+					Category:  "protocol_violation",
+					MatchDesc: "websocket upstream handshake rejected: reason=" + reject.Check.Reason,
+				})
+			}
+		}
+		// WS 握手响应阶段的脚本终止：101 尚未写出，与上游握手失败走同一
+		// 条 502 路径；脚本裁决必须补写安全事件，否则阻断在审计中失声。
+		if blocked := wsHandshakeScriptRejection(upstreamErr); blocked != nil {
+			ruleIDStr := blocked.Verdict.RuleIDStr
+			if ruleIDStr == "" {
+				ruleIDStr = "script.ws_handshake_block"
+			}
+			ruleName := blocked.Verdict.RuleName
+			if ruleName == "" {
+				ruleName = "WebSocket 握手响应脚本裁决"
+			}
+			matchDesc := blocked.Verdict.MatchDesc
+			if matchDesc == "" {
+				matchDesc = "websocket handshake blocked by response script"
+			}
+			secLog.Warn("websocket handshake blocked by response script",
+				slog.String("request_id", reqID),
+				slog.String("phase", blocked.Verdict.Phase),
+				slog.String("rule_id_str", ruleIDStr),
+				slog.String("rule_name", ruleName),
+			)
+			if opts.Writer != nil {
+				recordSecurityEvent(c, opts, store.SecurityEvent{
+					SiteID:    rt.Site.ID,
+					RequestID: reqID,
+					ClientIP:  cipStr,
+					Host:      host,
+					Path:      path,
+					Method:    method,
+					UserAgent: ua,
+					RuleIDStr: ruleIDStr,
+					RuleName:  ruleName,
+					RuleDesc:  "WebSocket 握手响应阶段脚本给出终止裁决",
+					Phase:     "ws_handshake",
+					Action:    string(action.Normalize(blocked.Verdict.Type)),
+					Category:  blocked.Verdict.Category,
+					MatchDesc: matchDesc,
+				})
+			}
 		}
 		if upstreamErr != nil {
 			errCode := 502
@@ -1185,6 +1529,20 @@ func Handler(opts Options) app.HandlerFunc {
 				errCode = 504
 			}
 			pages.WriteErrorPage(ctx, c, errCode, siteErrorPage(result.Site, errCode))
+		} else if blockReport.Challenge != "" {
+			// 响应阶段脚本的挑战裁决：proxy 已置空响应体并回传规范化类型，
+			// 挑战页必须由持有挑战管理器的数据面渲染，不能用通用状态码页顶替。
+			prepareResponseStageChallengeResponse(c)
+			challengeType := blockReport.Challenge
+			// 泛化 challenge 沿用请求阶段的「站点 → 全局」覆盖，使同一份
+			// challenge_action 配置在请求期与响应期渲染同一种挑战类型。
+			if action.Normalize(action.Type(challengeType)) == action.Challenge {
+				if covered := siteChallengeAction(&rt, sn); covered != "" {
+					challengeType = covered
+				}
+			}
+			renderResponseStageChallenge(c, opts, sn, &rt, reqID, challengeType, c.Response.StatusCode())
+			responseSize = int64(len(c.Response.Body()))
 		} else if !IsWebSocketUpgrade(c) && !IsSSERequest(c) {
 			if proxytransport.ResponseSizeUnknown(c) {
 				responseSize = 0
@@ -1203,7 +1561,10 @@ func Handler(opts Options) app.HandlerFunc {
 				if c.Response.Header.Get("Trailer") != "" {
 					responseSize = 0
 				}
-				if respBodyLen == 0 && respStatus >= 400 && respStatus != 404 {
+				if respBodyLen == 0 && respStatus >= 400 && respStatus != 404 &&
+					!(responseBlocked && blockReport.Drop) {
+					// drop 的语义就是「空响应体」：状态码已由脚本定稿，
+					// 这里若再渲染内置错误页就把 drop 变成了 intercept。
 					pages.WriteErrorPage(ctx, c, respStatus, siteErrorPage(result.Site, respStatus))
 					responseSize = int64(len(c.Response.Body()))
 				}
@@ -1226,9 +1587,51 @@ func Handler(opts Options) app.HandlerFunc {
 		if len(result.ObserveHits) > 0 {
 			wafAction = "observe"
 		}
+		// 检测降级必须同时进指标与访问日志：并发上限的副作用不能沉默。
+		detectionDegraded := strings.Join(reqCtx.DetectionDegraded, ",")
+		if detectionDegraded != "" && opts.Metrics != nil {
+			for range reqCtx.DetectionDegraded {
+				opts.Metrics.RecordDetectionDegraded()
+			}
+		}
+		// 响应阶段脚本在代理层完成改写，其阻断裁决只能通过请求上下文回传：
+		// 客户端收到的是一份脚本定稿的错误响应，若只按 result.Action 归类为
+		// none/observe，拦截会在访问日志、安全事件与指标里全部消失。
+		// 阻断优先于 observe——两者同时存在时，真正生效的是阻断。
+		if responseBlocked {
+			wafAction = "intercept"
+			ruleName := "响应阶段脚本阻断"
+			ruleDesc := "响应阶段脚本对上游响应给出了阻断裁决"
+			if blockReport.Challenge != "" {
+				// 挑战与阻断不是同一语义：动作名必须如实落库，否则访问日志与
+				// 安全事件会把一次挑战记录成拦截，运营侧无法区分放行与阻断。
+				// 挑战不计 WAFBlocks，与请求阶段内置挑战的口径一致。
+				wafAction = string(action.Normalize(action.Type(blockReport.Challenge)))
+				ruleName = "响应阶段脚本挑战"
+				ruleDesc = "响应阶段脚本对上游响应给出了挑战裁决"
+			} else if opts.Metrics != nil {
+				opts.Metrics.RecordWAFBlock()
+			}
+			recordSecurityEvent(c, opts, store.SecurityEvent{
+				SiteID:    rt.Site.ID,
+				RequestID: reqID,
+				ClientIP:  cipStr,
+				Host:      host,
+				Path:      path,
+				Method:    method,
+				UserAgent: ua,
+				RuleIDStr: "script.response_block",
+				RuleName:  ruleName,
+				RuleDesc:  ruleDesc,
+				Phase:     "response",
+				Action:    wafAction,
+				Category:  "script",
+				MatchDesc: blockReport.Script,
+			})
+		}
 		logAccess(accessLog, reqID, method, path, host, statusCode, wafAction)
 		if !isClientGoneForPlainAccessLog(ctx, wafAction) {
-			recordAccessLog(c, opts, accessLogInfo{SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host, Path: path, QueryString: rawQ, Method: method, UserAgent: ua, StatusCode: statusCode, WAFAction: wafAction, CacheState: cacheState, Upstream: base, UpstreamLatencyMs: upstreamLatencyMs, ResponseSize: responseSize, ResponseSizeKnown: true, HeaderOrder: reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }), TLSFingerprint: reqCtx.TLS, VisitorFusionEligible: rt.Site.TLSEnabled, VisitorFusionAction: result.Action, VisitorFusionBotScore: reqCtx.BotScoreResult})
+			recordAccessLog(c, opts, accessLogInfo{SiteID: rt.Site.ID, RequestID: reqID, ClientIP: cipStr, Host: host, Path: path, QueryString: rawQ, Method: method, UserAgent: ua, StatusCode: statusCode, WAFAction: wafAction, CacheState: cacheState, Upstream: base, UpstreamLatencyMs: upstreamLatencyMs, ResponseSize: responseSize, ResponseSizeKnown: true, DetectionDegraded: detectionDegraded, HeaderOrder: reqCtx.DerivedHeaderOrder(func() string { return strings.Join(reqCtx.HeaderKeys, ",") }), TLSFingerprint: reqCtx.TLS, VisitorFusionEligible: rt.Site.TLSEnabled, VisitorFusionAction: result.Action, VisitorFusionBotScore: reqCtx.BotScoreResult})
 		}
 		var upstreamHeader http.Header
 		if bufferedResp != nil {

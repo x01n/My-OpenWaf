@@ -1,6 +1,7 @@
 package jsplugin
 
 import (
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -109,6 +110,10 @@ func (e *Engine) recordFault(script *Script, stage string, err error) {
 	if script == nil {
 		return
 	}
+	if errors.Is(err, ErrNoSlot) {
+		e.recordSaturation(script, stage)
+		return
+	}
 	message := ""
 	if err != nil {
 		message = err.Error()
@@ -137,6 +142,36 @@ func (e *Engine) logger() *slog.Logger {
 		return slog.Default()
 	}
 	return e.log
+}
+
+/**
+ * recordSaturation 记录一次槽池饱和，且进程内只落一条日志。
+ *
+ * 饱和是容量问题而不是脚本缺陷。若交给 recordFault，管理端的「脚本上次执行
+ * 错误」会显示 execution slot unavailable，运维会去排查脚本代码，而实际要
+ * 做的是提高 PoolSize；真实报错也会被这条容量告警覆盖掉。因此饱和与脚本失败
+ * 分开记账：脚本的 FaultRecord 保持原样，饱和只在引擎上留一条指因日志。
+ *
+ * 只在首次饱和时写日志：饱和一旦出现就是持续的容量不足，每请求一条会把
+ * 数据面日志刷满；日志已带首次触发时的脚本、阶段与池大小，足以定位并定标
+ * PoolSize。脚本名与阶段取自首次触发点，不代表后续只有该脚本被跳过。
+ *
+ * pool_size 直接读 opts 里的归一化值，不加锁：Engine 创建后该字段只读，
+ * 而饱和检测发生在 Execute 已释放 e.mu 之后，任何多余加锁都只是风险。
+ *
+ * @param script 首次触发饱和的脚本。
+ * @param stage 脚本阶段。
+ */
+func (e *Engine) recordSaturation(script *Script, stage string) {
+	e.saturatedOnce.Do(func() {
+		e.logger().Warn("JavaScript plugin skipped: execution slot pool saturated",
+			slog.String("script", script.Name()),
+			slog.Uint64("script_id", uint64(script.ID())),
+			slog.String("stage", stage),
+			slog.Int("pool_size", e.opts.PoolSize),
+			slog.String("hint", "raise MY_OPENWAF_JS_PLUGIN_POOL_SIZE (or EngineOptions.PoolSize); saturated requests wait one script timeout, then skip per failure_mode"),
+		)
+	})
 }
 
 /**

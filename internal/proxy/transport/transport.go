@@ -1,9 +1,3 @@
-// Package transport 承载上游连接层的池化实现：共享 http.Transport / http.Client /
-// Hertz h2c / HTTP/3 客户端及其池生命周期（修剪、关闭、统计），以及请求协议与响应
-// 大小未知标记的上下文存取。
-//
-// 切分自 internal/proxy/proxy.go：父包 proxy 引用本包的导出符号，本包不反向依赖
-// 父包，二者不构成 import 环。
 package transport
 
 import (
@@ -28,6 +22,7 @@ import (
 	http2config "github.com/x01n/http2/config"
 	http2factory "github.com/x01n/http2/factory"
 
+	"My-OpenWaf/internal/netcfg"
 	"My-OpenWaf/internal/snapshot"
 	"My-OpenWaf/internal/upstream"
 )
@@ -75,8 +70,11 @@ type transportKey struct {
 	// 未经编码的完整 PEM 不得进入 map 键（日志/pprof 可倾泻键内容）。
 	// 证书内容变化时摘要变化，传输池旧键自然失效，旧连接随后被 Prune/超时回收。
 	clientCertFingerprint string
-	isHTTPS               bool
-	h2cPrior              bool
+	// netFingerprint 是全局网络参数（TCP 调优等）的摘要：参数变化产生新键，
+	// 新建 transport 的拨号器使用新参数；旧键由既有 prune 流程回收。
+	netFingerprint string
+	isHTTPS        bool
+	h2cPrior       bool
 }
 
 // upstreamClientCertFingerprint 计算站点级上游客户端证书的检索指纹。
@@ -114,11 +112,126 @@ var (
 )
 
 // newUpstreamDialer 构造共享上游 transport 的拨号器。
-func newUpstreamDialer() *net.Dialer {
-	return &net.Dialer{
-		Timeout:   upstreamDialTimeout,
-		KeepAlive: upstreamTCPKeepAlive,
+//
+// TCP 调优参数经 netcfg.DialerControl 注入：TCP_NODELAY / TCP_CONGESTION /
+// SO_KEEPALIVE 在 socket 创建时机设置；KeepAlive 周期沿用既有 30s，
+// keep_alive 关闭时置 -1（禁用），与 Control 回调内 SO_KEEPALIVE 不设置一致。
+func newUpstreamDialer(tcp netcfg.TCPConfig) *net.Dialer {
+	dialer := &net.Dialer{Timeout: upstreamDialTimeout}
+	if tcp.KeepAlive {
+		dialer.KeepAlive = upstreamTCPKeepAlive
+	} else {
+		dialer.KeepAlive = -1
 	}
+	if control := netcfg.DialerControl(tcp); control != nil {
+		dialer.Control = control
+	}
+	return dialer
+}
+
+// sharedTransportKey 是共享池键的唯一建池侧构造点，按 scheme 与站点 TLS 维度取值。
+//
+// transportKeyForUpstream 是同一份键定义的「活跃集」版本（仅供 Prune 使用），
+// 两者字段必须逐项同构，否则在用 transport 会被 Prune 误删。
+// TLS 维度只在 isHTTPS 为真时写入：明文上游的 transport 不带 TLSClientConfig，
+// 哪怕站点填了 SNI / skip-verify / 客户端证书。
+func sharedTransportKey(rt snapshot.SiteRuntime, isHTTPS bool) transportKey {
+	key := transportKey{
+		isHTTPS:        isHTTPS,
+		netFingerprint: rt.NetworkParams.Fingerprint(),
+	}
+	if isHTTPS {
+		key.tlsServerName = rt.Site.UpstreamTLSServerName
+		key.tlsSkipVerify = rt.Site.UpstreamTLSSkipVerify
+		key.clientCertFingerprint = upstreamClientCertFingerprint(rt)
+	}
+	return key
+}
+
+// upstreamPoolBounds 推导共享 transport 的每 host 连接上限与空闲池总容量。
+//
+// 关键事实：共享 transport 的池键（transportKey）不含上游 host，所有站点共用一个
+// Transport；Go 的 maxIdleConnsPerHost / MaxConnsPerHost 在 Transport 内部【按 host
+// 分桶】，而 MaxIdleConns 是【整个 Transport】的空闲连接总上限
+// （net/http/transport.go tryPutIdleConn：idleLRU.len() > t.MaxIdleConns 即按 LRU
+// 关闭最旧的空闲连接）。因此三项必须满足：
+//
+//	MaxIdleConnsPerHost == MaxConnsPerHost == perHost        （上限内的连接一定能回池）
+//	MaxIdleConns         >= perHost × max(2, hostBuckets)  （覆盖多 host 分桶的总量）
+//
+// hostBuckets 取站点内与该 transport 同 scheme 的上游 host 桶数（站点 upstream_urls
+// 支持逗号分隔多上游，见 snapshot.parseUpstreamURLs）。下限取 2 与配置化之前的
+// 1024 = 2 × 512 一致：单/双上游时容量与旧实现相同，不产生回归，也不为没出现过的
+// host 预留内存。
+//
+// 不做这个覆盖时的后果：N 个上游 host 各自可占 perHost 条连接（合计 N×perHost
+// 在飞），空闲池只有 perHost 规模时，后释放的连接绝大多数因池满被直接关闭，下一个
+// 请求只能重新拨号 —— 即「每请求一次 TCP 建连 + 一次 TIME-WAIT」的复用退化。
+// 单上游假设下 512/512/1024 成立；实测 N≥3 时 1024 已不够（可达并发 512×N）。
+//
+// 残余边界（本函数不覆盖）：两个及以上【不同站点】共享同一池（同 scheme + 同 TLS
+// 维度）时，各自 host 数叠加可以超过单站点上界。这种情况 Go 仍按 LRU 淘汰最旧空闲
+// 连接，最近释放的热点连接可复用，但冷连接的复用率会下降；要彻底消除需把池按站点
+// 拆分（transport 数 = 站点数，TLS 会话缓存也随之按站点复制），代价明显，本次不做。
+//
+// 内存代价：空闲池按需增长，每条空闲连接占用 ReadBufferSize+WriteBufferSize = 32 KiB，
+// 理论上限 = max(2, hostBuckets) × perHost × 32 KiB（默认 perHost=512：单/双上游
+// 32 MiB，3 上游 48 MiB）；IdleConnTimeout=30s 在峰值后回收空闲连接，稳态远低于上界。
+func upstreamPoolBounds(tcp netcfg.TCPConfig, hostBuckets int) (maxConnsPerHost, maxIdleConns int) {
+	perHost := tcp.MaxUpstreamConnectionsPerHost
+	if perHost <= 0 {
+		// 兜底：网络参数未经 NormalizeConfig 时退回默认值（0 在 Transport 里是「不限」）。
+		perHost = netcfg.DefaultConfig().TCP.MaxUpstreamConnectionsPerHost
+	}
+	idleHostBuckets := hostBuckets
+	if idleHostBuckets < 2 {
+		// 下限 2 保持与旧硬编码 1024 = 2 × 512 相同的单/双上游容量。
+		idleHostBuckets = 2
+	}
+	return perHost, idleHostBuckets * perHost
+}
+
+// upstreamHostBuckets 返回单条上游 base 在共享 transport 中占用的 host 分桶数。
+//
+// Go 的空闲池与并发上限都按 connectMethodKey（"host:port"，缺省端口按 scheme 补齐）
+// 分桶，一条上游恰好占一个桶；base 无法解析或无 host 时返回 0，不计入容量推导。
+func upstreamHostBuckets(base string) int {
+	u, err := url.Parse(NormalizeUpstreamURL(base))
+	if err != nil || u.Host == "" {
+		return 0
+	}
+	return 1
+}
+
+// isH2CUpstreamBase / isH3UpstreamBase 判断上游是否走独立的 h2c 单例或 h3 池，
+// 这类上游不占用共享池的 host 分桶。
+func isH2CUpstreamBase(base string) bool {
+	return shouldUseHertzUpstream(strings.TrimSpace(base))
+}
+
+func isH3UpstreamBase(base string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(base)), "h3://")
+}
+
+// siteUpstreamHostBuckets 统计站点内与该 transport 同 scheme 的上游 host 桶数。
+//
+// 只在建池（池未命中）时调用，命中路径不产生遍历开销。rt.UpstreamURLs 为空
+// （只给单条 base 的调用方）时按 1 计。
+func siteUpstreamHostBuckets(rt snapshot.SiteRuntime, isHTTPS bool) int {
+	buckets := 0
+	for _, base := range rt.UpstreamBasesForPool() {
+		if isH2CUpstreamBase(base) || isH3UpstreamBase(base) {
+			continue
+		}
+		if isHTTPSUpstreamBase(base) != isHTTPS {
+			continue
+		}
+		buckets += upstreamHostBuckets(base)
+	}
+	if buckets < 1 {
+		buckets = 1
+	}
+	return buckets
 }
 
 /**
@@ -135,14 +248,7 @@ func SharedTransportForUpstream(rt snapshot.SiteRuntime, base string) *http.Tran
 // sharedTransportForUpstreamClassified 是 SharedTransportForUpstream 的
 // 免归一入口：调用方已通过 ResolveUpstreamBase 求得 isHTTPS，直接取池。
 func sharedTransportForUpstreamClassified(rt snapshot.SiteRuntime, isHTTPS bool) *http.Transport {
-	key := transportKey{
-		isHTTPS: isHTTPS,
-	}
-	if isHTTPS {
-		key.tlsServerName = rt.Site.UpstreamTLSServerName
-		key.tlsSkipVerify = rt.Site.UpstreamTLSSkipVerify
-		key.clientCertFingerprint = upstreamClientCertFingerprint(rt)
-	}
+	key := sharedTransportKey(rt, isHTTPS)
 
 	transportMu.RLock()
 	if tr, ok := transportPool[key]; ok {
@@ -151,18 +257,16 @@ func sharedTransportForUpstreamClassified(rt snapshot.SiteRuntime, isHTTPS bool)
 	}
 	transportMu.RUnlock()
 
+	// 空闲池容量必须覆盖上游并发峰值：池容量小于并发时，响应结束释放的
+	// 连接会因池满被直接关闭，下一个请求只能重新拨号，形成「每请求一次
+	// TCP 建连 + 一次 TIME-WAIT」的抖动（实测并发 320 时 TIME-WAIT 数量
+	// 与已完成请求数 1:1）。三项容量的推导与多上游 host 的口径见 upstreamPoolBounds。
+	maxConnsPerHost, maxIdleConns := upstreamPoolBounds(rt.NetworkParams.TCP, siteUpstreamHostBuckets(rt, isHTTPS))
+
 	tr := &http.Transport{
-		// 空闲池容量必须覆盖上游并发峰值：池容量小于并发时，响应结束释放的
-		// 连接会因池满被直接关闭，下一个请求只能重新拨号，形成「每请求一次
-		// TCP 建连 + 一次 TIME-WAIT」的抖动（实测并发 320 时 TIME-WAIT 数量
-		// 与已完成请求数 1:1）。512/512 与 MaxConnsPerHost 对齐，保证上限内
-		// 释放的连接一定能回池复用；IdleConnTimeout 30s 仍会让峰值后的空闲
-		// 连接自然回收，不会长期占用内存。
-		MaxIdleConns: 1024,
-
-		MaxIdleConnsPerHost: 512,
-
-		IdleConnTimeout: 30 * time.Second,
+		MaxIdleConns:        maxIdleConns,
+		MaxIdleConnsPerHost: maxConnsPerHost,
+		IdleConnTimeout:     30 * time.Second,
 		// 空闲连接超时，避免长时间占用资源。
 		ReadBufferSize:  16 << 10,
 		WriteBufferSize: 16 << 10,
@@ -173,11 +277,12 @@ func sharedTransportForUpstreamClassified(rt snapshot.SiteRuntime, isHTTPS bool)
 		// 禁用 HTTP/2 的压缩，避免 CRIME 攻击。
 		DisableCompression: true,
 		// 每上游并发连接上限，避免一次性洪峰占满所有临时端口，导致 i/o timeout。
-		// 与空闲池同量级，保证上限内的连接释放后都能回池复用。
-		MaxConnsPerHost: 512,
+		// 取值来自 network_params.tcp.max_upstream_conns_per_host；与
+		// MaxIdleConnsPerHost 恒相等，保证上限内的连接释放后都能回池复用。
+		MaxConnsPerHost: maxConnsPerHost,
 		// 连接建立与响应头等待超时，与探活路径
 		// internal/upstream/health.go 的 newHTTPProbeTransport 同量级对齐。
-		DialContext:           newUpstreamDialer().DialContext,
+		DialContext:           newUpstreamDialer(rt.NetworkParams.TCP).DialContext,
 		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
 		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 	}
@@ -346,43 +451,132 @@ var (
 // 大文件）会重新变成无上限。
 var (
 	hertzH2CGateMu sync.Mutex
-	hertzH2CGates  = make(map[string]chan struct{})
+	hertzH2CGates  = make(map[string]*hertzH2CGate)
 )
 
-// hertzH2CUpstreamGateCapacity 是每个上游 host 的在飞 h2c 请求上限。
+// hertzH2CGate 是单个上游 host 的在飞 h2c 请求闸门。
+//
+// 不用带缓冲 channel 表示容量：channel 容量在创建时固定，配置热更新后无法调整，
+// 只能整表重建，而重建会丢掉已经阻塞在旧 channel 上的等待者。这里用「计数 +
+// 广播」：每次释放关闭当前轮次的 wake 并换一个新的，等待者被唤醒后重新读取
+// 实时容量，因此容量放宽/收紧都能在下一次释放时立刻生效，且不会丢等待者。
+type hertzH2CGate struct {
+	mu       sync.Mutex
+	inflight int
+	// wake 是「关闭即广播」的信号通道，每次释放时替换。
+	wake chan struct{}
+}
+
+/**
+ * newHertzH2CGate 创建一个空闲闸门。
+ *
+ * @return 尚未有任何在飞请求的闸门。
+ */
+func newHertzH2CGate() *hertzH2CGate {
+	return &hertzH2CGate{wake: make(chan struct{})}
+}
+
+/**
+ * acquire 在容量允许时占用一个名额，否则等待释放或 ctx 取消。
+ *
+ * @param ctx      等待期间可取消的 context。
+ * @param capacity 当前生效的在飞请求上限，每次唤醒后重新读取。
+ * @return 幂等的释放函数；ctx 取消时返回错误且不占名额。
+ */
+func (g *hertzH2CGate) acquire(ctx context.Context, capacity int) (func(), error) {
+	for {
+		g.mu.Lock()
+		if g.inflight < capacity {
+			g.inflight++
+			g.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					g.mu.Lock()
+					g.inflight--
+					close(g.wake)
+					g.wake = make(chan struct{})
+					g.mu.Unlock()
+				})
+			}, nil
+		}
+		wake := g.wake
+		g.mu.Unlock()
+
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+/**
+ * inFlight 返回当前占用的名额数，仅供观测与同包测试断言。
+ *
+ * @return 在飞请求数。
+ */
+func (g *hertzH2CGate) inFlight() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inflight
+}
+
+// hertzH2CUpstreamGateCapacity 是每个上游 host 的在飞 h2c 请求上限的兜底值。
 //
 // 声明为 var 而非 const，仅为让同包测试能以小容量驱动闸门阻塞；运行期不做写入。
-// 取值必须在建闸门前改动（闸门按当时的容量创建）。
-var hertzH2CUpstreamGateCapacity = 128
+// 线上容量由 network_params.tcp.max_upstream_conns_per_host 决定，见
+// hertzGateCapacityFor；本变量只在该配置为零值（未归一化的手写配置、测试构造）
+// 时兜底，取值与 netcfg 默认值 512 保持一致，不再保留历史硬编码 128。
+var hertzH2CUpstreamGateCapacity = netcfg.DefaultConfig().TCP.MaxUpstreamConnectionsPerHost
+
+/**
+ * hertzGateCapacityFor 返回某个 TCP 配置对应的 h2c 在飞请求上限。
+ *
+ * h1/h2(TLS) 出站由 Go Transport 的 MaxConnsPerHost 限流，容量取自
+ * upstreamPoolBounds(rt.NetworkParams.TCP)；h2c 走 hertz fork，fork 没有任何
+ * 连接数或并发旋钮，只能在 DoHertzUpstream 里用闸门限流。两处必须取同一个
+ * 配置项，否则「同一份 max_upstream_conns_per_host」在不同协议上含义不同。
+ *
+ * 0 与负数回落到 hertzH2CUpstreamGateCapacity（其默认值与 netcfg 默认 512
+ * 相同）：计数闸门的 0 容量会让闸门退化成完全阻塞，与「未配置 = 历史默认」相悖。
+ *
+ * @param tcp 站点网络参数中的 TCP 组。
+ * @return 闸门容量，恒为正数。
+ */
+func hertzGateCapacityFor(tcp netcfg.TCPConfig) int {
+	if tcp.MaxUpstreamConnectionsPerHost > 0 {
+		return tcp.MaxUpstreamConnectionsPerHost
+	}
+	if hertzH2CUpstreamGateCapacity > 0 {
+		return hertzH2CUpstreamGateCapacity
+	}
+	return netcfg.DefaultConfig().TCP.MaxUpstreamConnectionsPerHost
+}
 
 // acquireHertzH2CGate 按 host 取/建闸门并占用一个名额。
 //
 // 调用方必须把返回的释放函数交给响应体关闭路径调用 —— 不得在 Do 返回后就释放。
 // ctx 在等待名额期间取消时返回 ctx 错误，并【不】占用名额，因此释放函数为 nil。
-func acquireHertzH2CGate(ctx context.Context, host string) (release func(), err error) {
+func acquireHertzH2CGate(ctx context.Context, host string, capacity int) (release func(), err error) {
 	hertzH2CGateMu.Lock()
 	gate := hertzH2CGates[host]
 	if gate == nil {
-		gate = make(chan struct{}, hertzH2CUpstreamGateCapacity)
+		gate = newHertzH2CGate()
 		hertzH2CGates[host] = gate
 	}
 	hertzH2CGateMu.Unlock()
 
-	select {
-	case gate <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() { <-gate })
-		}, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return gate.acquire(ctx, capacity)
 }
 
 // resetHertzH2CUpstreamGates 清空闸门表，仅供同包测试隔离使用。
 func resetHertzH2CUpstreamGates() {
 	hertzH2CGateMu.Lock()
-	hertzH2CGates = make(map[string]chan struct{})
+	hertzH2CGates = make(map[string]*hertzH2CGate)
 	hertzH2CGateMu.Unlock()
 }
 
@@ -727,9 +921,10 @@ func DoHertzUpstream(ctx context.Context, rt snapshot.SiteRuntime, base string, 
 		return nil, nil, nil, nil, err
 	}
 	// 在飞请求闸门：fork 无连接数旋钮，只能在此按 host 限流（见
-	// hertzH2CUpstreamGates）。闸门在真正的上游 round trip 之前占用，
-	// 名额不足时等待，等待期间允许 ctx 取消。
-	releaseGate, err := acquireHertzH2CGate(ctx, req.URL.Host)
+	// hertzH2CUpstreamGates）。容量取 network_params.tcp.max_upstream_conns_per_host，
+	// 与 h1/h2(TLS) 出站的 MaxConnsPerHost 同源。闸门在真正的上游 round trip
+	// 之前占用，名额不足时等待，等待期间允许 ctx 取消。
+	releaseGate, err := acquireHertzH2CGate(ctx, req.URL.Host, hertzGateCapacityFor(rt.NetworkParams.TCP))
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -802,6 +997,13 @@ type UpstreamBaseResolution struct {
 	HertzH2C   bool              // == 旧的 shouldUseHertzUpstream(base)
 }
 
+/**
+ * ResolveUpstreamBase 对上游 base 做一次性 scheme 分类，并取对应的 transport。
+ *
+ * @param rt 站点运行时。
+ * @param base 上游基础 URL。
+ * @return scheme 分类结果与对应传输实现。
+ */
 func ResolveUpstreamBase(rt snapshot.SiteRuntime, base string) UpstreamBaseResolution {
 	lower := strings.ToLower(base)
 	if strings.HasPrefix(lower, "h2c://") {
@@ -809,7 +1011,7 @@ func ResolveUpstreamBase(rt snapshot.SiteRuntime, base string) UpstreamBaseResol
 		// 前缀折叠匹配只在判定阶段。
 		return UpstreamBaseResolution{
 			Normalized: "http://" + base[6:],
-			Transport:  h2cTransportForUpstream(),
+			Transport:  h2cTransportForUpstream(rt.NetworkParams.TCP),
 			HertzH2C:   true,
 		}
 	}
@@ -831,7 +1033,7 @@ func ResolveUpstreamBase(rt snapshot.SiteRuntime, base string) UpstreamBaseResol
 		if target == "h2c" {
 			return UpstreamBaseResolution{
 				Normalized: "http://" + rest,
-				Transport:  h2cTransportForUpstream(),
+				Transport:  h2cTransportForUpstream(rt.NetworkParams.TCP),
 				HertzH2C:   true,
 			}
 		}
@@ -860,35 +1062,59 @@ func UpstreamRoundTripperForBase(rt snapshot.SiteRuntime, base string) (http.Rou
 	return res.Transport, res.Normalized
 }
 
+// h2cPriorTransports 按每 host 并发上限缓存 h2c prior-knowledge transport。
+//
+// 此前是单个全局单例，MaxConnsPerHost 从未赋值（0 = 不限），且不读
+// tcp.max_upstream_conns_per_host：h2c 上游在高并发下可以无限建连，与
+// h1/h2(TLS) 出站（sharedTransportForUpstream 受 perHost 约束）语义不一致。
+// 改为按 perHost 分桶：不同站点配置各自拿到符合自身上限的 transport，
+// 相同容量继续共享，不影响连接复用。旧实现「首次调用固化」的问题一并消除。
 var (
-	h2cTransportMu   sync.RWMutex
-	h2cTransportInst *http.Transport
+	h2cTransportMu    sync.RWMutex
+	h2cTransportByCap map[int]*http.Transport
 )
 
-func h2cTransportForUpstream() *http.Transport {
+/**
+ * h2cTransportForUpstream 返回给定网络参数下的 h2c prior-knowledge transport。
+ *
+ * MaxConnsPerHost 与 MaxIdleConnsPerHost 都取 max_upstream_conns_per_host，
+ * 满足「上限内的连接一定能回池」；MaxIdleConns 取 2×perHost，与
+ * upstreamPoolBounds 的单/双上游容量同口径。
+ *
+ * @param tcp 站点生效的 TCP 网络参数。
+ * @return 该容量分桶下的共享 transport。
+ */
+func h2cTransportForUpstream(tcp netcfg.TCPConfig) *http.Transport {
+	perHost, maxIdle := upstreamPoolBounds(tcp, 2)
+
 	h2cTransportMu.RLock()
-	if h2cTransportInst != nil {
+	if tr := h2cTransportByCap[perHost]; tr != nil {
 		h2cTransportMu.RUnlock()
-		return h2cTransportInst
+		return tr
 	}
 	h2cTransportMu.RUnlock()
 
 	tr := &http.Transport{
-		MaxIdleConns:        512,
-		MaxIdleConnsPerHost: 128,
-		IdleConnTimeout:     90 * time.Second,
-		ForceAttemptHTTP2:   true,
-		DisableCompression:  true,
+		MaxIdleConns:        maxIdle,
+		MaxIdleConnsPerHost: perHost,
+		// 与 h1/h2 出站同源：0 会让 h2c 上游在洪峰下无界建连。
+		MaxConnsPerHost:    perHost,
+		IdleConnTimeout:    90 * time.Second,
+		ForceAttemptHTTP2:  true,
+		DisableCompression: true,
 	}
 	tr.Protocols = new(http.Protocols)
 	tr.Protocols.SetUnencryptedHTTP2(true)
 
 	h2cTransportMu.Lock()
-	if h2cTransportInst != nil {
+	if existing := h2cTransportByCap[perHost]; existing != nil {
 		h2cTransportMu.Unlock()
-		return h2cTransportInst
+		return existing
 	}
-	h2cTransportInst = tr
+	if h2cTransportByCap == nil {
+		h2cTransportByCap = make(map[int]*http.Transport, 1)
+	}
+	h2cTransportByCap[perHost] = tr
 	h2cTransportMu.Unlock()
 	return tr
 }
@@ -899,6 +1125,7 @@ func http3TransportForUpstream(rt snapshot.SiteRuntime, upstreamHost string) *ht
 		tlsServerName:         rt.Site.UpstreamTLSServerName,
 		tlsSkipVerify:         rt.Site.UpstreamTLSSkipVerify,
 		clientCertFingerprint: upstreamClientCertFingerprint(rt),
+		netFingerprint:        rt.NetworkParams.Fingerprint(),
 	}
 	http3TransportMu.RLock()
 	if tr, ok := http3TransportPool[key]; ok {
@@ -913,7 +1140,7 @@ func http3TransportForUpstream(rt snapshot.SiteRuntime, upstreamHost string) *ht
 		MinVersion:         tls.VersionTLS13,
 		NextProtos:         []string{http3.NextProtoH3},
 		// 复用 QUIC/TLS1.3 会话，命中后可走 1-RTT 恢复握手，降低上游 QUIC 连接建立开销。
-		ClientSessionCache: tls.NewLRUClientSessionCache(32),
+		ClientSessionCache: tls.NewLRUClientSessionCache(rt.NetworkParams.UpstreamQUIC.SessionCacheSize),
 	}
 	if cert, hasCert, err := upstream.UpstreamClientCertificate(rt); err != nil {
 		slog.Warn("h3 upstream transport skipped client cert", slog.String("site_host", rt.Site.Host), slog.String("error", err.Error()))
@@ -925,15 +1152,15 @@ func http3TransportForUpstream(rt snapshot.SiteRuntime, upstreamHost string) *ht
 		TLSClientConfig:    tlsCfg,
 		DisableCompression: true,
 		QUICConfig: &quic.Config{
-			MaxIdleTimeout:  30 * time.Second,
-			KeepAlivePeriod: 15 * time.Second,
+			MaxIdleTimeout:  time.Duration(rt.NetworkParams.UpstreamQUIC.MaxIdleTimeoutSeconds) * time.Second,
+			KeepAlivePeriod: time.Duration(rt.NetworkParams.UpstreamQUIC.KeepAlivePeriodSeconds) * time.Second,
 			// 作为客户端不需要服务端反向开双向流；quic-go 的 http3 默认值也是 -1。
 			// 保留 256 会让恶意/异常上游按连接再开 256 条流，纯属无谓的内存暴露面。
 			MaxIncomingStreams:             -1,
-			InitialStreamReceiveWindow:     2 << 20,
-			MaxStreamReceiveWindow:         6 << 20,
-			InitialConnectionReceiveWindow: 4 << 20,
-			MaxConnectionReceiveWindow:     15 << 20,
+			InitialStreamReceiveWindow:     uint64(rt.NetworkParams.UpstreamQUIC.InitialStreamReceiveWindow),
+			MaxStreamReceiveWindow:         uint64(rt.NetworkParams.UpstreamQUIC.MaxStreamReceiveWindow),
+			InitialConnectionReceiveWindow: uint64(rt.NetworkParams.UpstreamQUIC.InitialConnectionReceiveWindow),
+			MaxConnectionReceiveWindow:     uint64(rt.NetworkParams.UpstreamQUIC.MaxConnectionReceiveWindow),
 		},
 	}
 	http3TransportMu.Lock()
@@ -1058,7 +1285,9 @@ func PruneInactiveUpstreamTransports(sn *snapshot.Snapshot) PruneStats {
 	// 上游前已按「无上游」返回 502），故不必计入。
 	active := make(map[transportKey]struct{})
 	for _, rt := range sn.Sites {
-		for _, base := range rt.UpstreamURLs {
+		// 站点默认上游与路径转发规则上游都要计入，否则规则上游的池会被
+		// 误判为不活跃而在每次修剪时删除，造成连接池反复重建。
+		for _, base := range rt.UpstreamBasesForPool() {
 			active[transportKeyForUpstream(base, *rt)] = struct{}{}
 		}
 	}
@@ -1096,7 +1325,7 @@ func PruneInactiveUpstreamTransports(sn *snapshot.Snapshot) PruneStats {
 	for _, rt := range sn.Sites {
 		// 与 HTTP/1 活跃集同口径：逐条上游判断。多上游站点里非首条的 h3 上游
 		// 同样要计入，否则其在用 transport 会被判为不活跃而删除。
-		for _, base := range rt.UpstreamURLs {
+		for _, base := range rt.UpstreamBasesForPool() {
 			if !strings.HasPrefix(strings.ToLower(base), "h3://") {
 				continue
 			}
@@ -1110,6 +1339,7 @@ func PruneInactiveUpstreamTransports(sn *snapshot.Snapshot) PruneStats {
 				tlsServerName:         rt.Site.UpstreamTLSServerName,
 				tlsSkipVerify:         rt.Site.UpstreamTLSSkipVerify,
 				clientCertFingerprint: upstreamClientCertFingerprint(*rt),
+				netFingerprint:        rt.NetworkParams.Fingerprint(),
 			}
 			activeH3[key] = struct{}{}
 		}
@@ -1197,7 +1427,8 @@ func CloseIdleUpstreamTransports() (int, int, int) {
  * @return 与建池方一致的 transport 池键。
  */
 func transportKeyForUpstream(base string, rt snapshot.SiteRuntime) transportKey {
-	key := transportKey{}
+	// 网络参数指纹对所有 scheme 生效（TCP 调优在拨号层，与 TLS 无关）。
+	key := transportKey{netFingerprint: rt.NetworkParams.Fingerprint()}
 	if base != "" {
 		// RPC 别名先做归一，保证 tls/grpcs 与 https 在 transport 池中同键。
 		if target, _, ok := upstream.RPCUpstreamAliasForURL(base); ok {
@@ -1220,6 +1451,9 @@ type http3TransportKey struct {
 	tlsServerName         string
 	tlsSkipVerify         bool
 	clientCertFingerprint string
+	// netFingerprint 是全局网络参数（上游 QUIC 传输参数）的摘要：参数变化
+	// 产生新键，旧 transport 由 prune 流程回收。
+	netFingerprint string
 }
 
 var (

@@ -6,8 +6,10 @@
  *     文件系统、子进程与运行时内部的能力。脚本无法越出 WAF 进程。
  *   - 有界执行：每次调用受 wall-clock 超时与指令数双重限制，防止 while true 卡死
  *     数据面。超时按「放行」处理——自定义策略出问题不应导致站点整体不可用。
- *   - 池化复用：Lua 状态机创建成本高（约几十微秒），每请求新建会直接压垮吞吐。
- *     用 sync.Pool 复用，并在归还前清理脚本可能留下的全局状态。
+ *   - 状态机不复用：Lua 状态机创建成本不低，但标准库表与 _G 都是可变对象，
+ *     无法在不遗漏嵌套表、函数或元表的前提下可靠复原。被执行过的状态机一律
+ *     关闭，只有编译产物（*lua.FunctionProto）跨请求共享——既省下重复解析与
+ *     编译，又不会让前一次执行改写的库表污染后一次脚本。
  *   - panic 隔离：脚本触发的 panic 一律 recover，绝不允许打崩数据面。
  */
 package luaplugin
@@ -21,6 +23,8 @@ import (
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
+
+	"My-OpenWaf/internal/pluginenv"
 )
 
 // Stage 标识插件的执行时机。
@@ -31,10 +35,21 @@ const (
 	StagePre Stage = "pre"
 	// StagePost 在全部内置阶段之后执行，能读到检测结果。
 	StagePost Stage = "post"
+	// StageResponse 在代理拿到上游响应之后、写回客户端之前执行，可裁决
+	// （阻断）或改写响应。它不依赖 KV：Redis 不可用时脚本仍应能执行响应
+	// 阶段的阻断策略。
+	StageResponse Stage = "response"
+	// StageReview 在管道产生拦截类终态之后执行，复核该终态是否为已知
+	// 误报。脚本返回 {action="allow"} 时放行请求（对齐「拦截复核正则放行」
+	// 语义）；返回 nil 或其他动作时维持原终态。与 response 阶段一样不依赖
+	// KV，Redis 不可用时复核仍应能执行。
+	StageReview Stage = "review"
 )
 
 // Valid 报告 stage 取值是否受支持。
-func (s Stage) Valid() bool { return s == StagePre || s == StagePost }
+func (s Stage) Valid() bool {
+	return s == StagePre || s == StagePost || s == StageResponse || s == StageReview
+}
 
 const (
 	// defaultTimeout 是单次脚本执行的挂钟上限。
@@ -50,11 +65,17 @@ const (
 	maxScriptBytes = 256 * 1024
 
 	// 运行时 API 的资源上限，避免脚本通过大量表项或回调放大请求开销。
-	maxAPICalls              = 128
+	maxAPICalls = 128
+	// maxKVCalls 是 KV 方法的独立预算。
+	//
+	// 原先 KV 与 codec/log 共享 maxAPICalls：脚本打满 128 次日志后 ctx.kv 会
+	// 静默失效，故障表现与「Redis 不可用」无法区分。JS 侧 KV 一直是独立计数
+	// （maxKVCallsPerExecution），这里对齐，让两端的 KV 可用性只取决于 KV
+	// 自身调用量。
+	maxKVCalls               = 128
 	maxAPIMapEntries         = 256
 	maxAPIStringBytes        = 16 * 1024
-	maxHeaderValue           = 4 * 1024
-	maxResponseBody          = 16 * 1024
+	maxResponseBody          = pluginenv.MaxMutationBodyBytes
 	maxScriptLogMessageBytes = 2 * 1024
 
 	// decisionFromTable 的返回值会继续流入日志、响应与后续请求处理，
@@ -62,14 +83,28 @@ const (
 	maxDecisionActionBytes      = 64
 	maxDecisionMessageBytes     = 512
 	maxDecisionRedirectBytes    = 2048
-	maxDecisionHeaders          = 32
-	maxDecisionHeaderNameBytes  = 256
-	maxDecisionHeaderValueBytes = 2048
+	maxDecisionHeaders          = pluginenv.MaxMutationHeaders
+	maxDecisionHeaderNameBytes  = pluginenv.MaxMutationHeaderNameBytes
+	maxDecisionHeaderValueBytes = pluginenv.MaxMutationHeaderValueBytes
 	maxDecisionTags             = 32
 	maxDecisionTagBytes         = 128
 	maxDecisionTableEntries     = 128
-	minDecisionStatusCode       = 100
-	maxDecisionStatusCode       = 599
+	minDecisionStatusCode       = pluginenv.MinStatusCode
+	maxDecisionStatusCode       = pluginenv.MaxStatusCode
+)
+
+const (
+	// MaxMutationBodyBytes 是脚本单次写入请求体/响应体的上限（48 KiB）。
+	//
+	// 导出供数据面与测试引用同一数值：默认行为不变，调用方不应自行复制字面量。
+	// 该值与请求/响应快照上限一致，保证「读得到的样本就写得回」。
+	MaxMutationBodyBytes = maxMutationBodyBytes
+	// MaxRequestStageBodyBytes 是请求阶段脚本可读的请求体样本上限（48 KiB）。
+	// 数据面在填充 RequestCtx.Body 时已按同一上限截断。
+	MaxRequestStageBodyBytes = 48 * 1024
+	// MaxResponseStageBodyBytes 是响应阶段脚本可读的响应体样本上限（48 KiB）。
+	// 超过上限的部分不进入沙箱，ResponseView.BodyTruncated 置为 true。
+	MaxResponseStageBodyBytes = 48 * 1024
 )
 
 // ErrScriptTooLarge 表示脚本超过体积上限。
@@ -102,9 +137,14 @@ type Decision struct {
 	RequestMutation *RequestMutation
 	// ResponseMutation 是脚本对上游响应的改写；nil 表示不改写。
 	//
-	// 与 RequestMutation 相反，它只在 post 阶段有意义：post 在代理之后由
-	// proxy 的响应变换链消费，pre 阶段还没有响应可改。
+	// 与 RequestMutation 相反，它在 post 与 response 两个阶段有意义：两者
+	// 都在代理之后由响应变换链消费；pre 阶段还没有响应可改。
 	ResponseMutation *ResponseMutation
+	// SkipPhases 声明本请求可跳过的内置检测阶段，仅 pre 阶段生效。
+	//
+	// 取值已由 pluginenv.NormalizeSkipPhases 按白名单归一化：白名单外的值与
+	// 重复项被丢弃，空列表表示不跳过任何阶段。多个脚本的声明取并集。
+	SkipPhases []string
 }
 
 /**
@@ -167,6 +207,21 @@ type ContextKVBackend interface {
 	DeleteContext(ctx context.Context, key string)
 	IncrContext(ctx context.Context, key string, ttl time.Duration) (int64, error)
 }
+
+/**
+ * ErrVMSaturated 表示状态机额度已满、且在排队预算内没有等到空位。
+ *
+ * 与「脚本执行失败」必须可区分：前者是容量问题（调 config.LuaPluginPoolSize），
+ * 后者是脚本缺陷。调用方按 errors.Is 分流，避免把容量告警污染成脚本错误。
+ */
+var ErrVMSaturated = errors.New("luaplugin: lua state pool saturated")
+
+// errAcquireState 是额度取不到但调用方 context 仍有效时的错误文案。
+//
+// 用 %w 包装 ErrVMSaturated，调用方按 errors.Is 即可区分「容量饱和」与
+// 「脚本执行失败」；文案保留 "failed to acquire lua state"，便于按人类可读
+// 日志检索这条路径。
+var errAcquireState = fmt.Errorf("%w: failed to acquire lua state", ErrVMSaturated)
 
 /**
  * Script 是一段已编译的插件脚本。
@@ -273,7 +328,7 @@ func (s *Script) Stats() (runs, failures, timeouts int64, avg time.Duration) {
  */
 func Compile(name string, stage Stage, source string) (*Script, error) {
 	if !stage.Valid() {
-		return nil, fmt.Errorf("luaplugin: invalid stage %q (want pre or post)", stage)
+		return nil, fmt.Errorf("luaplugin: invalid stage %q (want pre, post, response or review)", stage)
 	}
 	if len(source) > maxScriptBytes {
 		return nil, fmt.Errorf("%w: %d > %d bytes", ErrScriptTooLarge, len(source), maxScriptBytes)

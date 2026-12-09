@@ -20,12 +20,16 @@ type NetworkDefaults struct {
 	DefaultNetwork      string `json:"default_network"`
 }
 
+/**
+ * TLSDefaults 是站点未显式覆盖时继承的 TLS 全局默认配置。
+ *
+ * default_alpn 只保留在 NetworkDefaults 一处（与 HTTP/2、HTTP/3 开关同源），
+ * 这里不再有 ALPN 字段，避免两个管理页各写一份而实际只认其中一个。
+ */
 type TLSDefaults struct {
 	MinVersion               string `json:"min_version"`
 	MaxVersion               string `json:"max_version"`
 	CipherSuites             string `json:"cipher_suites"`
-	DefaultALPN              string `json:"default_alpn"`
-	HasExplicitDefaultALPN   bool   `json:"-"`
 	CurvePreferences         string `json:"curve_preferences"`
 	PreferServerCipherSuites bool   `json:"prefer_server_cipher_suites"`
 	SessionTicketsEnabled    bool   `json:"session_tickets_enabled"`
@@ -86,7 +90,6 @@ func DefaultTLSDefaults() TLSDefaults {
 	return TLSDefaults{
 		MinVersion:               "TLS10",
 		MaxVersion:               "TLS13",
-		DefaultALPN:              DefaultALPNForProtocolSwitches(true, true),
 		CurvePreferences:         "X25519,CurveP256,CurveP384",
 		PreferServerCipherSuites: true,
 		SessionTicketsEnabled:    true,
@@ -221,9 +224,8 @@ func LoadTLSDefaults(raw string) TLSDefaults {
 		return cfg
 	}
 	var explicit struct {
-		DefaultALPN           *string `json:"default_alpn"`
-		SessionTicketsEnabled *bool   `json:"session_tickets_enabled"`
-		Allow0RTT             *bool   `json:"allow_0rtt"`
+		SessionTicketsEnabled *bool `json:"session_tickets_enabled"`
+		Allow0RTT             *bool `json:"allow_0rtt"`
 	}
 	if err := json.Unmarshal([]byte(raw), &explicit); err != nil {
 		return DefaultTLSDefaults()
@@ -237,11 +239,6 @@ func LoadTLSDefaults(raw string) TLSDefaults {
 	if strings.TrimSpace(cfg.MaxVersion) == "" {
 		cfg.MaxVersion = DefaultTLSDefaults().MaxVersion
 	}
-	if strings.TrimSpace(cfg.DefaultALPN) == "" {
-		cfg.DefaultALPN = DefaultTLSDefaults().DefaultALPN
-	}
-	cfg.DefaultALPN = NormalizeALPNList(cfg.DefaultALPN)
-	cfg.HasExplicitDefaultALPN = explicit.DefaultALPN != nil && strings.TrimSpace(*explicit.DefaultALPN) != ""
 	if strings.TrimSpace(cfg.CurvePreferences) == "" {
 		cfg.CurvePreferences = DefaultTLSDefaults().CurvePreferences
 	}
@@ -303,7 +300,19 @@ func H3Allow0RTT(envValue string, d TLSDefaults) bool {
 	}
 }
 
-func EffectiveSiteNetwork(siteALPN string, siteNetwork string, defaults NetworkDefaults, tlsDefaults TLSDefaults) (string, string) {
+/**
+ * EffectiveSiteNetwork 计算站点最终生效的 network 与 ALPN。
+ *
+ * ALPN 优先级：站点 alpn → 网络配置 default_alpn → 按 HTTP/2、HTTP/3
+ * 开关推导。网络默认值由 normalizeNetworkDefaults 保证已按开关回填，
+ * 这里不再读取任何 TLS 默认配置。
+ *
+ * @param siteALPN 站点级 ALPN 覆盖值。
+ * @param siteNetwork 站点级 network 覆盖值。
+ * @param defaults 全局网络默认配置。
+ * @return 生效的 network 与 ALPN 列表。
+ */
+func EffectiveSiteNetwork(siteALPN string, siteNetwork string, defaults NetworkDefaults) (string, string) {
 	defaults = normalizeNetworkDefaults(defaults)
 
 	network := NormalizeNetwork(siteNetwork)
@@ -315,17 +324,8 @@ func EffectiveSiteNetwork(siteALPN string, siteNetwork string, defaults NetworkD
 	}
 
 	alpn := strings.TrimSpace(siteALPN)
-	if alpn == "" && tlsDefaults.HasExplicitDefaultALPN {
-		alpn = strings.TrimSpace(tlsDefaults.DefaultALPN)
-	}
 	if alpn == "" {
 		alpn = strings.TrimSpace(defaults.DefaultALPN)
-	}
-	if alpn == "" {
-		alpn = strings.TrimSpace(tlsDefaults.DefaultALPN)
-	}
-	if alpn == "" {
-		alpn = DefaultALPNForProtocolSwitches(defaults.HTTP2Enabled, defaults.HTTP3Enabled)
 	}
 	alpn = NormalizeALPNList(strings.Join(filterALPNProtocols(parseALPNProtocols(alpn), defaults), ","))
 

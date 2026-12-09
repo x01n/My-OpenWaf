@@ -89,7 +89,7 @@ window.__owaf_pow_callback=function(c,h){
 <div style="color:#64748b">CAPTCHA unavailable / 验证码不可用</div>
 {{end}}
 </div>
-<button class="btn" onclick="go()">Submit / 提交</button>
+<button class="btn" id="chain-submit">Submit / 提交</button>
 <div class="footer">Protected by My-OpenWAF</div>
 <script>
 (function(){
@@ -248,6 +248,7 @@ function go(){
   document.body.appendChild(f);f.submit();
  }).catch(function(err){if(stEl)stEl.textContent=(err&&err.message)||'验证失败，请刷新重试。';});
 }
+document.getElementById('chain-submit').addEventListener('click',go);
 document.addEventListener('keypress',function(e){if(e.key==='Enter'&&document.getElementById('cap-answer-plain')===document.activeElement)go();});
 })();
 </script>

@@ -12,6 +12,7 @@ import (
 	"My-OpenWaf/internal/appresource"
 	"My-OpenWaf/internal/core/configoverride"
 	"My-OpenWaf/internal/imagery"
+	"My-OpenWaf/internal/netcfg"
 	"My-OpenWaf/internal/pkg/schemealias"
 	"My-OpenWaf/internal/store"
 	"My-OpenWaf/internal/store/access"
@@ -196,6 +197,7 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 	}
 
 	http2Config := http2ConfigFromMap(settingsMap)
+	networkParams := netcfg.LoadConfig(settingsMap[netcfg.SettingKeyNetParams])
 	hstsEnabled := settingBool(settingsMap, "hsts_enabled")
 	xssProtectionEnabled := settingBool(settingsMap, "xss_protection_enabled")
 	expectCTEnabled := settingBool(settingsMap, "expect_ct_enabled")
@@ -304,6 +306,11 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("site %d cache_rules: %w", s.ID, err)
 		}
+		_, parsedForwardingRules, err := store.NormalizeSiteForwardingRules(s.ForwardingRules)
+		if err != nil {
+			return nil, fmt.Errorf("site %d forwarding_rules: %w", s.ID, err)
+		}
+		forwardingRules := compileSiteForwardingRules(parsedForwardingRules, s)
 		clientIPHeaderOrder := parseClientIPHeaderOrder(s.ClientIPHeaderOrder)
 
 		siteListeners := enabledListenersBySite[s.ID]
@@ -328,7 +335,7 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 			listenerSite.Network = listener.Network
 			listenerSite.TLSEnabled = listener.TLSEnabled
 			listenerSite.CertID = listener.CertID
-			listenerSite.Network, listenerSite.ALPN = EffectiveSiteNetwork(listenerSite.ALPN, listenerSite.Network, networkDefaults, tlsDefaults)
+			listenerSite.Network, listenerSite.ALPN = EffectiveSiteNetwork(listenerSite.ALPN, listenerSite.Network, networkDefaults)
 			listenerSite.MinTLSVersion, listenerSite.MaxTLSVersion, listenerSite.CipherSuites = EffectiveSiteTLS(listenerSite.MinTLSVersion, listenerSite.MaxTLSVersion, listenerSite.CipherSuites, tlsDefaults)
 
 			var tlsConfig *tls.Config
@@ -436,6 +443,7 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 				Certificate:          cert,
 				NetworkDefaults:      networkDefaults,
 				TLSDefaults:          tlsDefaults,
+				NetworkParams:        networkParams,
 				Bind:                 listenerSite.Bind,
 				TLSConfig:            tlsConfig,
 				BotProtection:        botProtection,
@@ -447,6 +455,7 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 				CacheEnabled:         s.CacheEnabled,
 				CacheDefaultTTL:      s.CacheDefaultTTL,
 				CacheRules:           cacheRules,
+				ForwardingRules:      forwardingRules,
 				MaintenanceEnabled:   s.MaintenanceEnabled,
 				MaintenanceHTML:      s.MaintenanceHTML,
 				MaintenanceStatus:    s.MaintenanceStatus,
@@ -536,6 +545,7 @@ func Build(db *gorm.DB, rev uint64, dynamicKeyBase []byte) (*Snapshot, error) {
 		Protection:                        protection,
 		ProtectionDerived:                 CompileProtectionDerived(&protection),
 		HTTP2Config:                       http2Config,
+		NetworkParams:                     networkParams,
 		HSTSEnabled:                       hstsEnabled,
 		XSSProtectionEnabled:              xssProtectionEnabled,
 		ExpectCTEnabled:                   expectCTEnabled,
@@ -767,6 +777,17 @@ func mergeProtection(global store.ProtectionConfig, site store.Site) store.Prote
 		p.SkipPathByPhase = *site.SkipPathByPhase
 	}
 
+	// WebSocket 握手 Origin 校验：nil 继承全局，非 nil 显式覆盖启用/关闭。
+	if site.WebSocketOriginCheck != nil {
+		p.WebSocketOriginCheck = *site.WebSocketOriginCheck
+	}
+	// Origin 允许列表：nil 继承全局，非 nil（含 "[]"）整体覆盖。
+	// 非法 JSON 由 store.ParseWebSocketAllowedOriginsJSON 降级为空列表
+	// （只允许同源），写库前的严格校验由管理端负责。
+	if site.WebSocketAllowedOrigins != nil {
+		p.WebSocketAllowedOrigins = store.ParseWebSocketAllowedOriginsJSON(*site.WebSocketAllowedOrigins)
+	}
+
 	return p
 }
 
@@ -856,7 +877,7 @@ func parseUpstreamURLs(raw string) []string {
 
 func parseALPNProtocols(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
-		return strings.Split(DefaultTLSDefaults().DefaultALPN, ",")
+		return strings.Split(DefaultNetworkDefaults().DefaultALPN, ",")
 	}
 	seen := make(map[string]struct{})
 	out := make([]string, 0, 3)
@@ -872,7 +893,7 @@ func parseALPNProtocols(raw string) []string {
 		out = append(out, proto)
 	}
 	if len(out) == 0 {
-		return strings.Split(DefaultTLSDefaults().DefaultALPN, ",")
+		return strings.Split(DefaultNetworkDefaults().DefaultALPN, ",")
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -86,6 +87,9 @@ type accessLogInfo struct {
 	// 审计时必须能与 1-RTT 请求区分。
 	ZeroRTT        bool
 	TLSFingerprint tlsfp.TLSClientFingerprint
+	// DetectionDegraded 是本次请求因检测并发额度不足而降级的阶段名，
+	// 逗号分隔；空串表示检测完整执行。
+	DetectionDegraded string
 	// HeaderOrder 是已 join 的请求头顺序字符串，主路径直接复用 DerivedHeaderOrder，避免再次 Join。
 	HeaderOrder          string
 	UpstreamLatencyMs    int64
@@ -96,6 +100,11 @@ type accessLogInfo struct {
 	RequestBodyTruncated bool
 	RequestSize          int64
 	ResponseHeaders      string
+	// ResponseBodyPreview/ResponseBodyTruncated 允许调用方在响应体已被专门
+	// 缓冲的路径（缓存、应用路由捕获）直接传入原始实体，避免这里再从
+	// c.Response 反推。留空时由 buildAccessLogEntry 统一采集。
+	ResponseBodyPreview   string
+	ResponseBodyTruncated bool
 	// ForceRecord 保留请求体预取期间客户端连接中断的审计记录。
 	ForceRecord bool
 	// Minimal 仅记录状态、路由身份和指纹，早退时不得读取请求体或响应体。
@@ -107,9 +116,23 @@ type accessLogInfo struct {
 	VisitorFusionBotScore *pipeline.BotScoreInfo
 }
 
+/**
+ * shouldRecordDetailedSecurityEvent 判定安全事件是否采集审计载荷。
+ *
+ * observe 必须包含在内：它不阻断请求，是误报审核唯一的证据来源。此前
+ * observe 只在 status >= 400 时采集，而观察命中通常放行到上游并返回 2xx，
+ * 结果是全部 observe 事件的 request_body_preview 恒为空——误报复核时无据
+ * 可查，与「用日志修正误报」的目标直接冲突。
+ *
+ * drop 类事件仍保持采集：DROP 动作由四层网络栈丢弃，没有响应可回写，
+ * 请求体是唯一的现场证据。
+ *
+ * @param ev 待写入的安全事件。
+ * @return 需要采集请求头/请求体/体积时返回 true。
+ */
 func shouldRecordDetailedSecurityEvent(ev store.SecurityEvent) bool {
 	switch action.Normalize(action.Type(ev.Action)) {
-	case action.Drop, action.Intercept, action.RateLimit, action.Challenge, action.CaptchaChallenge, action.ShieldChallenge, action.ChainChallenge, action.Redirect:
+	case action.Drop, action.Intercept, action.RateLimit, action.Challenge, action.CaptchaChallenge, action.ShieldChallenge, action.ChainChallenge, action.Redirect, action.Observe:
 		return true
 	default:
 		return ev.StatusCode >= 400
@@ -174,7 +197,7 @@ func recordSecurityEvent(c *app.RequestContext, opts Options, ev store.SecurityE
 		ev.RequestBodyTruncated = ev.RequestBodyTruncated || truncated
 		ev.RequestSize = firstPositive(ev.RequestSize, size)
 	}
-	ev.RequestHeaders = logredact.SanitizeLogText(ev.RequestHeaders)
+	ev.RequestHeaders = logredact.SanitizeHeadersJSON(ev.RequestHeaders)
 	ev.RequestBodyPreview = logredact.SanitizeLogText(ev.RequestBodyPreview)
 	// 匹配片段直接来自请求内容，可能包含凭据类键值，按与请求头/请求体
 	// 相同的脱敏规则处理；长度上限由检测层（snippet.MaxLen）保证。
@@ -221,7 +244,17 @@ func buildAccessLogEntry(c *app.RequestContext, info accessLogInfo) store.Access
 	requestSize := info.RequestSize
 	requestHeaders := info.RequestHeaders
 	responseHeaders := info.ResponseHeaders
+	responseBody := info.ResponseBodyPreview
+	responseBodyTruncated := info.ResponseBodyTruncated
 	responseSize := info.ResponseSize
+	// bodyRedacted 记录请求体/响应体是否已由本函数内的采集函数完成脱敏。
+	// requestBodyPreview/responseBodyPreview 返回的预览已经过
+	// SanitizeBodyPreview（按内容类型选结构化或文本脱敏），而 SanitizeLogText
+	// 对自身输出幂等，因此再脱敏一次是纯重复的全串扫描——上限 8192 字节的
+	// 两次扫描占满每请求的固定开销。调用方直接填入的原始实体未经脱敏，
+	// 仍必须走脱敏。
+	requestBodyRedacted := false
+	responseBodyRedacted := false
 	if !info.Minimal && requestSize == 0 {
 		_, sampledBodyTruncated, sampledRequestSize := requestBodySample(c)
 		requestSize = sampledRequestSize
@@ -239,16 +272,28 @@ func buildAccessLogEntry(c *app.RequestContext, info accessLogInfo) store.Access
 			var bodyTruncated bool
 			requestBody, bodyTruncated, requestSize = requestBodyPreview(c)
 			requestBodyTruncated = requestBodyTruncated || bodyTruncated
+			requestBodyRedacted = true
 		}
 		requestHeaders = valueOrFallback(requestHeaders, requestHeadersJSON(c))
 		responseHeaders = valueOrFallback(responseHeaders, responseHeadersJSON(c))
+		if responseBody == "" {
+			responseBody, responseBodyTruncated = responseBodyPreview(c)
+			responseBodyRedacted = true
+		}
 	}
 	if logredact.IsDynamicProtectionKeyPath(c, info.Path) {
 		requestBody = "[redacted]"
+		// "[redacted]" 不含任何敏感关键字，SanitizeLogText 对它是恒等映射。
+		requestBodyRedacted = true
 	}
-	requestBody = logredact.SanitizeLogText(requestBody)
-	requestHeaders = logredact.SanitizeLogText(requestHeaders)
-	responseHeaders = logredact.SanitizeLogText(responseHeaders)
+	if !requestBodyRedacted {
+		requestBody = logredact.SanitizeLogText(requestBody)
+	}
+	requestHeaders = logredact.SanitizeHeadersJSON(requestHeaders)
+	responseHeaders = logredact.SanitizeHeadersJSON(responseHeaders)
+	if !responseBodyRedacted {
+		responseBody = logredact.SanitizeLogText(responseBody)
+	}
 
 	var fusion visitorfusion.Result
 	if shouldEvaluateVisitorFusion(info) {
@@ -260,41 +305,44 @@ func buildAccessLogEntry(c *app.RequestContext, info accessLogInfo) store.Access
 		// Redis 中的记录 created_at 恒为 0001-01-01，既无法排序也无法
 		// 作为查询源。GORM 对非零 CreatedAt 不再覆盖，因此 DB 与 Redis
 		// 会写入同一个时刻。
-		CreatedAt:            time.Now(),
-		SiteID:               info.SiteID,
-		RequestID:            info.RequestID,
-		ClientIP:             info.ClientIP,
-		Host:                 info.Host,
-		Path:                 info.Path,
-		QueryString:          logredact.SanitizeQueryString(info.QueryString),
-		Method:               info.Method,
-		StatusCode:           info.StatusCode,
-		WAFAction:            info.WAFAction,
-		CacheState:           info.CacheState,
-		Upstream:             logredact.SanitizeUpstreamURL(info.Upstream),
-		UserAgent:            info.UserAgent,
-		RequestHeaders:       requestHeaders,
-		RequestBodyPreview:   requestBody,
-		RequestBodyTruncated: requestBodyTruncated,
-		RequestSize:          requestSize,
-		ResponseHeaders:      responseHeaders,
-		HTTPProtocol:         info.HTTPProtocol,
-		UpstreamHTTPProtocol: info.UpstreamHTTPProtocol,
-		ZeroRTT:              info.ZeroRTT,
-		TLSVersion:           info.TLSFingerprint.TLSVersion,
-		TLSSNI:               info.TLSFingerprint.SNI,
-		TLSSNIPresence:       info.TLSFingerprint.SNIPresence(),
-		TLSALPN:              strings.Join(info.TLSFingerprint.ALPN, ","),
-		TLSJA3:               info.TLSFingerprint.JA3,
-		TLSJA3Hash:           info.TLSFingerprint.JA3Hash,
-		TLSJA4:               info.TLSFingerprint.JA4,
-		TLSCipherSuites:      tlsmeta.FormatCipherSuites(info.TLSFingerprint.CipherSuites),
-		TLSExtensions:        formatUint16Slice(info.TLSFingerprint.Extensions),
-		TLSCurves:            formatUint16Slice(info.TLSFingerprint.Curves),
-		TLSPointFormats:      formatUint8Slice(info.TLSFingerprint.PointFormats),
-		HeaderOrder:          info.HeaderOrder,
-		UpstreamLatencyMs:    info.UpstreamLatencyMs,
-		ResponseSize:         responseSize,
+		CreatedAt:             time.Now(),
+		SiteID:                info.SiteID,
+		RequestID:             info.RequestID,
+		ClientIP:              info.ClientIP,
+		Host:                  info.Host,
+		Path:                  info.Path,
+		QueryString:           logredact.SanitizeQueryString(info.QueryString),
+		Method:                info.Method,
+		StatusCode:            info.StatusCode,
+		WAFAction:             info.WAFAction,
+		CacheState:            info.CacheState,
+		Upstream:              logredact.SanitizeUpstreamURL(info.Upstream),
+		UserAgent:             info.UserAgent,
+		RequestHeaders:        requestHeaders,
+		RequestBodyPreview:    requestBody,
+		RequestBodyTruncated:  requestBodyTruncated,
+		RequestSize:           requestSize,
+		ResponseHeaders:       responseHeaders,
+		ResponseBodyPreview:   responseBody,
+		ResponseBodyTruncated: responseBodyTruncated,
+		HTTPProtocol:          info.HTTPProtocol,
+		UpstreamHTTPProtocol:  info.UpstreamHTTPProtocol,
+		ZeroRTT:               info.ZeroRTT,
+		DetectionDegraded:     info.DetectionDegraded,
+		TLSVersion:            info.TLSFingerprint.TLSVersion,
+		TLSSNI:                info.TLSFingerprint.SNI,
+		TLSSNIPresence:        info.TLSFingerprint.SNIPresence(),
+		TLSALPN:               strings.Join(info.TLSFingerprint.ALPN, ","),
+		TLSJA3:                info.TLSFingerprint.JA3,
+		TLSJA3Hash:            info.TLSFingerprint.JA3Hash,
+		TLSJA4:                info.TLSFingerprint.JA4,
+		TLSCipherSuites:       tlsmeta.FormatCipherSuites(info.TLSFingerprint.CipherSuites),
+		TLSExtensions:         formatUint16Slice(info.TLSFingerprint.Extensions),
+		TLSCurves:             formatUint16Slice(info.TLSFingerprint.Curves),
+		TLSPointFormats:       formatUint8Slice(info.TLSFingerprint.PointFormats),
+		HeaderOrder:           info.HeaderOrder,
+		UpstreamLatencyMs:     info.UpstreamLatencyMs,
+		ResponseSize:          responseSize,
 	}
 	if fusion.IsPersistable() {
 		entry.VisitorFusionClass = string(fusion.Classification)
@@ -481,6 +529,71 @@ func requestBodyPreview(c *app.RequestContext) (string, bool, int64) {
 	}
 	contentType := strings.ToLower(strings.TrimSpace(string(c.Request.Header.ContentType())))
 	return logredact.SanitizeBodyPreview(string(body), contentType), truncated, size
+}
+
+/**
+ * responseBodyPreview 提取上游响应体预览，上限与请求体一致。
+ *
+ * 只处理已被代理完整缓冲进内存的响应实体。普通转发在两种情况下会把实体
+ * 留在 `c.Response` 里：小响应整体缓冲（`SetBodyRaw`）与未知长度的完整探测；
+ * 其余情况走 `SetBodyStream`，字节直接写给客户端，内存中没有副本，此时返回
+ * 空串并由第二个返回值标记「有实体但未采集」，避免把「未采集」误读成「无响应体」。
+ *
+ * 压缩响应（`Content-Encoding` 非 identity）在落库前解压前缀：代理对小响应
+ * 做整体压缩后会把 gzip/brotli 字节放进同一个内存实体，不做这一步日志里就是
+ * 二进制乱码。解压产出受 logBodyPreviewLimit 钳制。
+ *
+ * @param c Hertz 请求上下文。
+ * @return 脱敏后的预览文本；是否因上限或不可采集而截断。
+ */
+func responseBodyPreview(c *app.RequestContext) (string, bool) {
+	if c == nil || responseBodyAbsent(c) {
+		return "", false
+	}
+	if c.Response.IsBodyStream() {
+		// 流式实体没有内存副本。已知长度说明确有未采集的正文，标记截断；
+		// 未知长度（SSE/分块）无法声明完整与否，保持未标记。
+		return "", c.Response.Header.ContentLength() > 0
+	}
+	body := c.Response.Body()
+	if len(body) == 0 {
+		return "", false
+	}
+	truncated := false
+	if encoding := string(c.Response.Header.Peek("Content-Encoding")); !logredact.IsIdentityEncoding(encoding) {
+		decoded, ok := logredact.DecodeBodyPrefix(body, encoding, logBodyPreviewLimit)
+		if !ok {
+			// 编码不受支持或解压失败：只保留体积事实，不把二进制写进日志。
+			return "", true
+		}
+		body = decoded
+		truncated = len(decoded) >= logBodyPreviewLimit
+	}
+	if len(body) > logBodyPreviewLimit {
+		body = body[:logBodyPreviewLimit]
+		truncated = true
+	}
+	contentType := strings.ToLower(strings.TrimSpace(string(c.Response.Header.ContentType())))
+	return logredact.SanitizeBodyPreview(string(body), contentType), truncated
+}
+
+/**
+ * responseBodyAbsent 判断响应按协议不可能携带实体。
+ *
+ * @param c Hertz 请求上下文。
+ * @return 1xx/204/304 与 HEAD 请求返回 true。
+ */
+func responseBodyAbsent(c *app.RequestContext) bool {
+	if c == nil {
+		return true
+	}
+	switch code := c.Response.StatusCode(); {
+	case code >= 100 && code < 200:
+		return true
+	case code == http.StatusNoContent, code == http.StatusNotModified:
+		return true
+	}
+	return bytes.EqualFold(c.Request.Method(), []byte(http.MethodHead))
 }
 
 func valueOrFallback(value, fallback string) string {
@@ -677,8 +790,22 @@ func earlyAccessIdentity(c *app.RequestContext, opts Options) (uint, net.IP) {
 	return rt.Site.ID, security.ResolveClientIP(c, rt.XFFMode, rt.TrustedCIDR, rt.ClientIPHeaderOrder)
 }
 
+/**
+ * shouldRecordDetailedAccessLog 判定是否采集访问日志的审计载荷。
+ *
+ * 采集范围是全部请求：请求头、请求体、响应头、响应体四类载荷对所有落库的
+ * 访问日志都记录，不再只保留拦截与 4xx/5xx。此前只在 `waf_action != none`
+ * 或 `status >= 400` 时采集，导致占日志多数的放行请求在详情页里只有状态码
+ * 与指纹，请求体与响应体始终为空——这正是「请求日志显示不完整」的直接成因。
+ *
+ * 采样仍由 shouldRecordAccessLog 独立控制：本函数只决定已决定要记录的
+ * 那条日志带多少载荷，不改变采样口径。
+ *
+ * @param info 访问日志条目。
+ * @return 恒定 true；参数保留以维持调用点语义清晰。
+ */
 func shouldRecordDetailedAccessLog(info accessLogInfo) bool {
-	return info.WAFAction != "none" || info.StatusCode >= 400
+	return true
 }
 
 /**

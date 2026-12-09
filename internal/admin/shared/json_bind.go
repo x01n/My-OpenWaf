@@ -87,6 +87,8 @@ func SiteJSONBlobKeys() []string {
 		"cc_rules",
 		"client_ip_header_order",
 		"skip_path_by_phase",
+		"websocket_allowed_origins",
+		"forwarding_rules",
 	}
 }
 
@@ -104,6 +106,8 @@ func BindSiteFromRequestBody(body []byte, dst *store.Site) error {
 func bindSiteFromRaw(raw map[string]json.RawMessage, dst *store.Site) error {
 	skipPathRaw, skipPathPresent := raw["skip_path_by_phase"]
 	skipPathNull := skipPathPresent && strings.TrimSpace(string(skipPathRaw)) == "null"
+	allowedOriginsRaw, allowedOriginsPresent := raw["websocket_allowed_origins"]
+	allowedOriginsNull := allowedOriginsPresent && strings.TrimSpace(string(allowedOriginsRaw)) == "null"
 	preserved := PeelJSONStringBlobs(raw, SiteJSONBlobKeys())
 	if s, ok := preserved["skip_path_by_phase"]; ok && !skipPathNull {
 		if err := ValidateSkipPathByPhase(s); err != nil {
@@ -142,6 +146,9 @@ func bindSiteFromRaw(raw map[string]json.RawMessage, dst *store.Site) error {
 	if v, ok := raw["dynamic_js_paths"]; ok && strings.TrimSpace(string(v)) == "null" {
 		dst.DynamicJSPaths = ""
 	}
+	if s, ok := preserved["forwarding_rules"]; ok {
+		dst.ForwardingRules = s
+	}
 	if s, ok := preserved["cc_rules"]; ok {
 		dst.CCRules = s
 	}
@@ -153,6 +160,19 @@ func bindSiteFromRaw(raw map[string]json.RawMessage, dst *store.Site) error {
 			dst.SkipPathByPhase = nil
 		} else {
 			dst.SkipPathByPhase = &s
+		}
+	}
+	// websocket_allowed_origins 是三态覆盖列表：JSON null = 继承全局；
+	// 显式数组（含 "[]"）= 覆盖，空数组表示只允许同源。
+	if s, ok := preserved["websocket_allowed_origins"]; ok {
+		if allowedOriginsNull {
+			dst.WebSocketAllowedOrigins = nil
+		} else {
+			normalized, err := store.NormalizeWebSocketAllowedOriginsJSON(s)
+			if err != nil {
+				return err
+			}
+			dst.WebSocketAllowedOrigins = &normalized
 		}
 	}
 	// challenge_action / captcha_type 是独立三态标量字段：JSON null 表示

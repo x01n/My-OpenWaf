@@ -270,8 +270,8 @@ func ImportBackup(db *gorm.DB, data *BackupData, replaceMode bool) error {
 func validateBackupJSPlugins(plugins []JSPlugin) error {
 	for i := range plugins {
 		plugin := plugins[i]
-		if plugin.Stage != JSStageRequest && plugin.Stage != JSStageResponse {
-			return fmt.Errorf("%w: plugin %q stage must be request or response", ErrInvalidBackupJSPlugin, plugin.Name)
+		if plugin.Stage != JSStageRequest && plugin.Stage != JSStagePost && plugin.Stage != JSStageResponse {
+			return fmt.Errorf("%w: plugin %q stage must be request, post or response", ErrInvalidBackupJSPlugin, plugin.Name)
 		}
 		if plugin.FailureMode != JSFailureModeOpen && plugin.FailureMode != JSFailureModeClosed {
 			return fmt.Errorf("%w: plugin %q failure_mode must be fail_open or fail_closed", ErrInvalidBackupJSPlugin, plugin.Name)

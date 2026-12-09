@@ -331,8 +331,8 @@ journey
 
 ### TLS-05 ALPN 与 h2/h2c/h3 协商
 
-TCP 侧 ALPN 两级生成：站点 `alpn` 为空时取 `TLSDefaults.DefaultALPN`（含
-`HasExplicitDefaultALPN` 三态判断，`internal/snapshot/tls.go:318-326`），再由
+TCP 侧 ALPN 两级生成：站点 `alpn` 为空时取 `NetworkDefaults.DefaultALPN`（`network_config`
+单字段来源，`internal/snapshot/tls.go:313-330`），再由
 `tcpTLSALPNProtocols` 从 TCP 候选里剔除 `h3`（`internal/app/server.go:1869-1890`），因为 h3 只在
 UDP 上协商。随后 `GetConfigForClient` 走 `tcpTLSConfigForClientHello`：基线含 `h2` 且
 （服务端最大版本 < 1.2 **或** ClientHello 声明的最大版本 < 1.2）才 `Clone` 剥掉 `h2`
@@ -350,8 +350,8 @@ h3 侧：站点 TLS 配置被 `Clone` 后强制 `NextProtos = ["h3"]` 并抬到 
 `quic.Config.Allow0RTT` 透传（`:884-886`），判定集中在 `snapshot.H3Allow0RTT`，环境变量
 `MY_OPENWAF_H3_ALLOW_0RTT` 优先于配置（`internal/snapshot/tls.go:277-303`）。
 
-因果链是单向的：站点 `alpn` 为空 → 继承全局 `DefaultALPN`（`HasExplicitDefaultALPN` 三态，
-`internal/snapshot/tls.go:318-326`）→ TCP 侧剔除 `h3`（`internal/app/server.go:1869-1890`）→
+因果链是单向的：站点 `alpn` 为空 → 继承 `network_config.default_alpn`
+（`internal/snapshot/tls.go:313-330`）→ TCP 侧剔除 `h3`（`internal/app/server.go:1869-1890`）→
 基线含 `h2` 且服务端或 ClientHello 最大版本 < 1.2 时 `Clone` 剥掉 `h2`（`:1900-1916`）→
 协商落到 `http/1.1` → 5 秒盾在 `RequireHTTP2` 下恒判失败
 （`internal/waf/challenge/shield.go:77-97`）。整条链上只有第一步和最后一步会留日志，

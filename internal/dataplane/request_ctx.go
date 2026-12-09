@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"mime"
 	"net"
@@ -378,6 +379,34 @@ func hasInternalHTTP3HeaderPrefix(k []byte) bool {
 }
 
 /**
+ * externalRequestHeaderCount 返回不含内部 h3 元数据头的请求头字段数。
+ *
+ * h3 边缘把连接级信息（协议、TLS 指纹、0-RTT 等）经回环转发给数据面时，
+ * 会追加最多 15 个 `X-OpenWaf-Internal-*` 头。它们不是客户端发来的字段，
+ * 却会被 `Header.Len()` 计入 `MaxHeaderFields`，导致同一条配置在 h3 下的
+ * 有效字段预算比 h2 少 15 个——h3 客户端在 86 个字段时就被 431，h2 可以
+ * 用到 100。这里按前缀剔除内部头，使两种协议对客户端字段的约束一致。
+ *
+ * 只在调用方已确认「原始计数超限」时才需要精确计数，因此本函数的 O(n)
+ * 遍历不会出现在每个请求的热路径上。
+ *
+ * @param c Hertz 请求上下文。
+ * @return 客户端可见的请求头字段数。
+ */
+func externalRequestHeaderCount(c *app.RequestContext) int {
+	if c == nil {
+		return 0
+	}
+	count := 0
+	c.Request.Header.VisitAll(func(k, _ []byte) {
+		if !hasInternalHTTP3HeaderPrefix(k) {
+			count++
+		}
+	})
+	return count
+}
+
+/**
  * clearInternalHTTP3RequestMetadataHeaders 剥离客户端可能伪造的内部 h3 元数据头。
  *
  * 绝大多数请求（HTTP/1.1、HTTP/2 以及不带内部头的 h3 回环请求）没有任何内部头。
@@ -686,7 +715,10 @@ func (s *prefetchedRequestBodyStream) Close() error {
 }
 
 func requestBodySampleBeforePipeline(c *app.RequestContext) ([]byte, bool, int64) {
-	if IsH2ExtendedWebSocketConnect(c) {
+	// CONNECT 没有请求体：h2/h3 扩展 CONNECT 的流数据是隧道载荷，HTTP/1.1
+	// CONNECT 之后同样是隧道字节。任何取体动作都会阻塞在永不结束的流上，
+	// 因此这里按方法整体跳过，而不是只跳 WebSocket 扩展 CONNECT。
+	if isConnectRequest(c) {
 		return nil, false, 0
 	}
 	return requestBodySample(c)
@@ -746,6 +778,43 @@ func requestBodySample(c *app.RequestContext) ([]byte, bool, int64) {
 	return headTailBodySample(body, requestInspectionBodyLimit), true, size
 }
 
+/**
+ * readRequestBodyPrefix 读取请求体前缀，至多 readMaxSize 字节。
+ *
+ * 读取语义与 io.ReadAll(io.LimitReader(r, readMaxSize)) 完全一致：到达上限
+ * 前的 EOF 视为正常结束，不产生错误。差别只在分配策略——io.ReadAll 从
+ * 512 字节起倍增扩容，48 KiB 采样窗内要经历 7 次扩容与拷贝，实测累计分配
+ * 约 130 KiB，是实际读取量的 2.7 倍。请求头里的 Content-Length 是一个可信
+ * 的容量提示：按它一次分配即可覆盖绝大多数请求。客户端谎报长度最多让首块
+ * 偏小或偏大，前者随后仍按倍增扩容，后者只是多占一点容量，读到什么字节
+ * 完全不受影响。
+ *
+ * @param r 请求体流。
+ * @param contentLength 声明的请求体长度；负值表示未知。
+ * @param readMaxSize 读取上限，已含超限探测所需的那 1 字节。
+ * @return 已读前缀；到达上限前 EOF 不算错误。
+ */
+func readRequestBodyPrefix(r io.Reader, contentLength, readMaxSize int) ([]byte, error) {
+	if r == nil || readMaxSize <= 0 {
+		return nil, nil
+	}
+	var buf bytes.Buffer
+	if contentLength > 0 {
+		// 多留 512 字节余量：CopyN 在读到上限前还会再发起一次读取，容量
+		// 恰好用尽会触发一次多余的翻倍扩容。
+		hint := contentLength + 512
+		if hint > readMaxSize {
+			hint = readMaxSize
+		}
+		buf.Grow(hint)
+	}
+	if _, err := io.CopyN(&buf, r, int64(readMaxSize)); err != nil && !errors.Is(err, io.EOF) {
+		return buf.Bytes(), err
+	}
+	return buf.Bytes(), nil
+}
+
+// ensureRequestBodySnapshot 组装并缓存本次请求的请求体快照。
 func ensureRequestBodySnapshot(c *app.RequestContext) requestBodySnapshot {
 	if snap, ok := requestBodySnapshotFromContext(c); ok {
 		return snap
@@ -753,7 +822,9 @@ func ensureRequestBodySnapshot(c *app.RequestContext) requestBodySnapshot {
 	if c == nil {
 		return requestBodySnapshot{}
 	}
-	if IsH2ExtendedWebSocketConnect(c) {
+	// CONNECT 无请求体，且其流在隧道建立后会持续存在。这里必须按方法整体
+	// 跳过快照，否则普通 CONNECT（如 :protocol=coap）会卡在读流上。
+	if isConnectRequest(c) {
 		return requestBodySnapshot{}
 	}
 
@@ -798,7 +869,7 @@ func ensureRequestBodySnapshot(c *app.RequestContext) requestBodySnapshot {
 	if len(contentEncoding) > 0 {
 		readMaxSize = requestBodySnapshotReadMaxSize
 	}
-	prefetched, readErr := io.ReadAll(io.LimitReader(stream, int64(readMaxSize)))
+	prefetched, readErr := readRequestBodyPrefix(stream, contentLength, readMaxSize)
 	snap.prefetched = prefetched
 	snap.original = stream
 	snap.hasMore = len(prefetched) > requestInspectionBodyLimit

@@ -22,7 +22,10 @@ import (
  * 会污染这些判断。因此只在交给 http3.Transport 之前对副本改写。
  */
 type upstreamHTTP3RoundTripper struct {
-	base *http3.Transport
+	// base 声明为接口而不是 *http3.Transport：0-RTT 重发语义只依赖
+	// RoundTripper 契约，用接口既满足依赖倒置，也让重发/清标记可用
+	// 假 RoundTripper 直接断言，无需起真实 QUIC 上游。
+	base http.RoundTripper
 }
 
 /**
@@ -56,6 +59,11 @@ func (t *upstreamHTTP3RoundTripper) RoundTrip(req *http.Request) (*http.Response
 
 	earlyReq := req.Clone(req.Context())
 	earlyReq.Method = earlyMethod
+	// RFC 8470 §5.2：中间件以 early data 向上游发出请求时，必须带 Early-Data: 1。
+	// 入站是 1-RTT 时原始请求没有该头，但这里确实用上游缓存的 session ticket
+	// 走了 0-RTT，上游必须能识别重放风险窗口；入站本身已是 0-RTT 时该头已为
+	// "1"，此处幂等。设置发生在副本上，不改写调用方的原始请求。
+	earlyReq.Header.Set("Early-Data", "1")
 	rsp, err := t.base.RoundTrip(earlyReq)
 	if err == nil {
 		return rsp, nil
@@ -65,6 +73,11 @@ func (t *upstreamHTTP3RoundTripper) RoundTrip(req *http.Request) (*http.Response
 	}
 
 	retryReq := req.Clone(req.Context())
+	// 重发是全新的 1-RTT 请求：服务端已明确拒绝 early 数据，这份请求不可能
+	// 被重放。RFC 8470 §5.1/§5.2 的 Early-Data 语义只描述「可能被重放」的
+	// 请求，把它带到重发上会让上游对正常请求做多余的重放防护（例如强制
+	// 425 或拒绝写操作）。只清理副本，不改写调用方的原始请求。
+	retryReq.Header.Del("Early-Data")
 	if req.GetBody != nil {
 		body, bodyErr := req.GetBody()
 		if bodyErr != nil {

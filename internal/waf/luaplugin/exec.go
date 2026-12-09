@@ -10,7 +10,8 @@ import (
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
-	"golang.org/x/net/http/httpguts"
+
+	"My-OpenWaf/internal/pluginenv"
 )
 
 // handlerName 是脚本必须定义的入口函数名。
@@ -30,6 +31,9 @@ type RequestView struct {
 	ClientIP    string
 	Method      string
 	Path        string
+	// OriginalPath 是请求阶段插件改写 Path 之前的不可变入站路径；空串表示
+	// 调用方未填充，语义上等于 Path。
+	OriginalPath string
 	RawQuery    string
 	Host        string
 	UserAgent   string
@@ -43,11 +47,30 @@ type RequestView struct {
 	TLSJA3      string
 	TLSJA4      string
 	TLSSNI      string
-	// Phase/Action 是内置阶段的判定结果，仅 post 阶段有值。
+	// ContentLength 是请求体在传输层的声明长度；缺失时回退为已读取字节数。
+	ContentLength int64
+	// BodyTruncated 报告 Body 是否只是数据面截断后的样本。
+	BodyTruncated bool
+	// RawHeaders 保留请求头的原始大小写键名；Headers 为小写归一化视图。
+	RawHeaders map[string]string
+	// Env 是宿主注入的统一环境（站点/防护/TLS/Geo/IP 声誉/运行时）。
+	Env pluginenv.Env
+	// Phase/Action 是内置阶段的判定结果，post 与 response 阶段有值。
+	//
+	// 两者与 Verdict.Phase/Verdict.Action 同源，保留独立字段是为了兼容既有
+	// 脚本：早期版本只有这两个字段，脚本直接读 ctx.phase 判断结论来源。
 	Phase  string
 	Action string
-	// Verdict 是仅在 post 阶段注入的安全内置判定元数据。
+	// Verdict 是仅在 post / review / response 阶段注入的安全内置判定元数据。
+	//
+	// 响应阶段在代理之后执行，脚本按检测结论改写响应时必须能读到它；未命中
+	// 时 Matched 为 false，与 post 阶段语义一致。
 	Verdict VerdictView
+	// ObserveHits 是本次请求全部「仅观察命中」的判定元数据，仅 post 阶段
+	// 非空。脚本据多阶段命中做聚合判断（例如同类观察命中累计到一定条数
+	// 后升级为拦截）时必须能一次看到全部命中，而不是只看到被内置终态
+	// 覆盖的那一条。
+	ObserveHits []VerdictView
 
 	// Response 是可选的上游响应快照；pre 阶段通常为空。
 	Response ResponseView
@@ -64,22 +87,50 @@ type RequestView struct {
 
 /**
  * ResponseView 是可选的、受限的上游响应快照。
+ *
+ * Body 超过 MaxResponseStageBodyBytes 时只保留前缀，BodyTruncated 置为 true；
+ * 脚本据此避免把截断样本当成完整响应做长度判断。
  */
 type ResponseView struct {
 	StatusCode  int
 	ContentType string
 	Headers     map[string]string
 	Body        string
+	// ContentLength 是上游声明的响应体长度；缺失时为 0。
+	ContentLength int64
+	// BodyTruncated 报告 Body 是否被截断。
+	BodyTruncated bool
+	// RawHeaders 保留响应头的原始大小写键名。
+	RawHeaders map[string]string
+	// RequestHost/RequestUserAgent 是触发本次响应的请求侧标识。
+	RequestHost      string
+	RequestUserAgent string
+	// TLS/Geo 与请求视图同源，供响应阶段做与请求上下文相关的判断。
+	TLS pluginenv.TLS
+	Geo pluginenv.Geo
 }
 
-// VerdictView 是暴露给 post 脚本的内置判定安全子集。
+// VerdictView 是暴露给 post / review 脚本的内置判定安全子集。
 type VerdictView struct {
-	Matched    bool
-	Phase      string
-	Action     string
-	Category   string
-	RuleID     uint
-	RuleIDStr  string
+	Matched   bool
+	Phase     string
+	Action    string
+	Category  string
+	RuleID    uint
+	RuleIDStr string
+	// RuleName / RuleDesc 是原规则的名称与说明，无注册表条目时为空。
+	RuleName string
+	RuleDesc string
+	// MatchDesc 是原命中的说明文案；review 阶段用它做误报形态匹配。
+	MatchDesc string
+	// MatchSnippet 是触发命中的内容片段，已由规则侧截断。
+	MatchSnippet string
+	// MatchScore 是 OWASP 命中时的累计风险分值；0 表示不适用。脚本按分值
+	// 阈值做二次决策时依赖该字段，见 pipeline.BlockedEvent 的同名字段。
+	MatchScore int
+	// MatchPart 是命中部位（url/body/header/cookie/all）。脚本识别「仅在
+	// body 命中」这类误报形态时依赖该字段。
+	MatchPart  string
 	StatusCode int
 	RedirectTo string
 	Tags       []string
@@ -198,10 +249,21 @@ func (s *Script) Run(ctx context.Context, pool *vmPool, req RequestView, kv KVBa
 		req.SetRuntimeHooks(s.logFn, s.debugFn)
 	}
 
-	L := pool.get()
+	// 超时与指令上限双闸：context 负责挂钟超时，指令钩子兜住紧密循环
+	// （紧密计算循环可能长时间不触发 context 检查点）。
+	//
+	// 排队等待与脚本执行必须用两份独立预算：早期实现把两者合进同一个
+	// WithTimeout(ctx, s.timeout)，饱和时排队已经吃掉大部分预算，拿到状态机
+	// 后 runCtx 立刻到期，脚本以「超时」失败并返回零值判定——策略静默失效，
+	// 且失败原因被记成执行超时，与真实原因（排队）不符。现在排队只消耗
+	// s.timeout（由 vmPool.get 内部计时），执行窗口在拿到状态机之后才开始计时。
+	L := pool.get(ctx, s.timeout)
 	if L == nil {
 		s.failures.Add(1)
-		return Decision{}, errors.New("luaplugin: failed to acquire lua state")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Decision{}, fmt.Errorf("luaplugin: %q aborted while waiting for a lua state: %w", s.name, ctxErr)
+		}
+		return Decision{}, errAcquireState
 	}
 	L.SetTop(0)
 	defer func() {
@@ -209,10 +271,9 @@ func (s *Script) Run(ctx context.Context, pool *vmPool, req RequestView, kv KVBa
 		pool.put(L)
 	}()
 
-	// 超时与指令上限双闸：context 负责挂钟超时，指令钩子兜住紧密循环
-	// （紧密计算循环可能长时间不触发 context 检查点）。
 	runCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+
 	L.SetContext(runCtx)
 	defer L.RemoveContext()
 
@@ -296,31 +357,47 @@ func decisionFromLua(v lua.LValue) (Decision, error) {
 	}
 }
 
+/**
+ * luaFirstTableField 按给定顺序取出第一个表类型字段。
+ *
+ * 顶层判定表的 headers 与 set_headers 共用一套解析：headers 是 Lua 侧的写法，
+ * set_headers 与 jsplugin 的请求计划对齐。类型不符的键不阻断后续键，与 Lua 侧
+ * 「非法条目跳过」的整体语义一致——脚本把 headers 误写成字符串时，仍然接受
+ * 紧接着的 set_headers，而不是让两者一起失效。
+ *
+ * @param tbl 判定表。
+ * @param keys 候选键名，按优先级排列。
+ * @return 命中的表与是否找到。
+ */
+func luaFirstTableField(tbl *lua.LTable, keys ...string) (*lua.LTable, bool) {
+	for _, key := range keys {
+		if value, ok := tbl.RawGetString(key).(*lua.LTable); ok {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
 func decisionFromTable(tbl *lua.LTable) (Decision, error) {
 	dec := Decision{}
 	if s, ok := tbl.RawGetString("action").(lua.LString); ok {
 		dec.Action = truncateString(string(s), maxDecisionActionBytes)
 	}
 	if s, ok := tbl.RawGetString("message").(lua.LString); ok {
-		if value := truncateString(string(s), maxDecisionMessageBytes); !containsSensitiveDecisionText(value) {
-			dec.Message = value
-		}
+		dec.Message = truncateString(string(s), maxDecisionMessageBytes)
 	}
 	if s, ok := tbl.RawGetString("redirect_to").(lua.LString); ok {
 		dec.RedirectTo = safeRedirectTarget(truncateString(string(s), maxDecisionRedirectBytes))
 	}
-	if n, ok := tbl.RawGetString("status_code").(lua.LNumber); ok {
-		status := int(n)
-		if n == lua.LNumber(status) && status >= minDecisionStatusCode && status <= maxDecisionStatusCode {
-			dec.StatusCode = status
-		}
+	if status, ok := responseStatusCodeFromTable(tbl); ok {
+		// 顶层判定表与 response 子表共用同一套状态码解析：status_code 为准，
+		// status 兜底（JS 请求阶段计划用 status 作别名）。
+		dec.StatusCode = status
 	}
 	if s, ok := tbl.RawGetString("response_body").(lua.LString); ok {
-		if value := truncateString(string(s), maxResponseBody); !containsSensitiveDecisionText(value) {
-			dec.ResponseBody = value
-		}
+		dec.ResponseBody = truncateString(string(s), maxResponseBody)
 	}
-	if hdrs, ok := tbl.RawGetString("headers").(*lua.LTable); ok {
+	if hdrs, ok := luaFirstTableField(tbl, "headers", "set_headers"); ok {
 		dec.SetHeaders = make(map[string]string, maxDecisionHeaders)
 		entries := 0
 		visited := 0
@@ -336,8 +413,8 @@ func decisionFromTable(tbl *lua.LTable) (Decision, error) {
 			}
 			name := string(ks)
 			value := string(vs)
-			if !httpguts.ValidHeaderFieldName(name) || !allowedDecisionHeader(name) ||
-				strings.ContainsAny(value, "\r\n") || containsSensitiveDecisionText(value) {
+			if !pluginenv.IsHTTPToken(name) || !allowedResponseHeader(name) ||
+				!pluginenv.IsValidHeaderValue(value) {
 				return
 			}
 			dec.SetHeaders[name] = truncateString(value, maxDecisionHeaderValueBytes)
@@ -356,14 +433,68 @@ func decisionFromTable(tbl *lua.LTable) (Decision, error) {
 			}
 			visited++
 			if s, isStr := val.(lua.LString); isStr {
-				value := truncateString(string(s), maxDecisionTagBytes)
-				if !containsSensitiveDecisionText(value) {
-					dec.Tags = append(dec.Tags, value)
-				}
+				dec.Tags = append(dec.Tags, truncateString(string(s), maxDecisionTagBytes))
 			}
 		})
 		if len(dec.Tags) == 0 {
 			dec.Tags = nil
+		}
+	}
+	// skip_phases 只接受字符串数组：白名单过滤统一交给 pluginenv，避免此处
+	// 再维护一份阶段名清单。非法条目静默丢弃而不是报错——跳过是优化手段，
+	// 不是安全边界，脚本写错阶段名不应让整份判定失效。
+	if phases, ok := tbl.RawGetString("skip_phases").(*lua.LTable); ok {
+		names := make([]string, 0, len(pluginenv.SkipPhaseWhitelist()))
+		visited := 0
+		phases.ForEach(func(_, val lua.LValue) {
+			if visited >= maxDecisionTableEntries {
+				return
+			}
+			visited++
+			if s, isStr := val.(lua.LString); isStr {
+				names = append(names, string(s))
+			}
+		})
+		dec.SkipPhases = pluginenv.NormalizeSkipPhases(names)
+	}
+	// phase_order 是 skip_phases 中 order=... 指令的显式写法：归一化后追加到
+	// 末尾，多个脚本合并时后执行者覆盖先前的顺序。
+	if order, ok := tbl.RawGetString("phase_order").(*lua.LTable); ok {
+		names := make([]string, 0, len(pluginenv.SkipPhaseWhitelist()))
+		visited := 0
+		order.ForEach(func(_, val lua.LValue) {
+			if visited >= maxDecisionTableEntries {
+				return
+			}
+			visited++
+			if s, isStr := val.(lua.LString); isStr {
+				names = append(names, string(s))
+			}
+		})
+		if normalized := pluginenv.NormalizePhaseOrder(names); len(normalized) > 1 {
+			dec.SkipPhases = append(dec.SkipPhases, pluginenv.FormatPhaseOrder(normalized))
+		}
+	}
+	// phase_plan 是粘性顺序指令的显式写法：编码为 order! 指令追加到末尾，
+	// 引擎除本次请求立即生效外，还会把它写入按站点/策略持久化的顺序计划，
+	// 后续请求默认继承。空表是「清除已持久计划」的显式信号；有内容但全部
+	// 非法时忽略，避免脚本笔误把已有计划误清空。
+	if plan, ok := tbl.RawGetString("phase_plan").(*lua.LTable); ok {
+		names := make([]string, 0, len(pluginenv.SkipPhaseWhitelist()))
+		visited := 0
+		plan.ForEach(func(_, val lua.LValue) {
+			if visited >= maxDecisionTableEntries {
+				return
+			}
+			visited++
+			if s, isStr := val.(lua.LString); isStr {
+				names = append(names, string(s))
+			}
+		})
+		if visited == 0 {
+			dec.SkipPhases = append(dec.SkipPhases, pluginenv.FormatStickyPhaseOrder(nil))
+		} else if normalized := pluginenv.NormalizePhaseOrder(names); len(normalized) > 0 {
+			dec.SkipPhases = append(dec.SkipPhases, pluginenv.FormatStickyPhaseOrder(normalized))
 		}
 	}
 	// 请求与响应改写分别从 request / response 子表读取，互不影响：宿主按
@@ -375,31 +506,6 @@ func decisionFromTable(tbl *lua.LTable) (Decision, error) {
 		dec.ResponseMutation = responseMutationFromTable(sub)
 	}
 	return dec, nil
-}
-
-// containsSensitiveDecisionText 报告 Lua Decision 输出是否含明显认证秘密。
-// 请求上下文仍按用户决策保留原始可读；净化只发生在返回宿主、进入日志/响应前。
-func containsSensitiveDecisionText(value string) bool {
-	lower := strings.ToLower(value)
-	for _, marker := range []string{"authorization", "cookie", "set-cookie", "bearer"} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// allowedDecisionHeader 限制 Lua 只能设置普通端到端响应头。
-// 敏感认证头、逐跳头和实体长度头由宿主统一生成，避免脚本破坏响应边界。
-func allowedDecisionHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "www-authenticate", "proxy-authenticate",
-		"connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
-		"content-length", "location":
-		return false
-	default:
-		return true
-	}
 }
 
 func safeRedirectTarget(raw string) string {

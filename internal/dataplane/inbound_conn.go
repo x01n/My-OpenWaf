@@ -321,13 +321,47 @@ type fixURITLSTransport struct {
 	handler                  network.OnData
 	OnAccept                 func(net.Conn) context.Context
 	OnConnect                func(context.Context, network.Conn) context.Context
-	active                   int32
-	shuttingDown             int32
-	mu                       sync.RWMutex
-	ln                       net.Listener
+	// observer 是可选的入站连接生命周期观察者，用于统计 h2 连接的开闭。
+	// 为 nil 时不产生任何额外开销（热路径只多一次 nil 判断）。
+	observer     InboundConnObserver
+	active       int32
+	shuttingDown int32
+	mu           sync.RWMutex
+	ln           net.Listener
 }
 
+/**
+ * InboundConnObserver 接收入站 TLS 连接的生命周期事件。
+ *
+ * 只报告「已经完成 TLS 握手、进入服务循环」的连接：握手失败的连接在
+ * 指标上没有意义（既不承载请求，也不属于任何一种 ALPN 协议）。
+ *
+ * @param protocol 协商出的 ALPN，如 "h2" / "http/1.1"；未协商时为空串。
+ * @param open     true 表示连接开始服务，false 表示连接已结束。
+ */
+type InboundConnObserver func(protocol string, open bool)
+
 func NewFixURITLSTransporter(options *config.Options) network.Transporter {
+	return newFixURITLSTransporter(options, nil)
+}
+
+/**
+ * NewFixURITLSTransporterWithObserver 构造带连接生命周期观察者的 TLS 传输层。
+ *
+ * 观察者在握手完成后按协商出的 ALPN 报告 open，并在该连接的服务 goroutine
+ * 退出时报告 close。它与 NewFixURITLSTransporter 共用同一份实现，避免两条
+ * 构造路径的字段映射漂移。
+ *
+ * @param observer 连接生命周期观察者；nil 等价于 NewFixURITLSTransporter。
+ * @return 与 hertz config.Options 兼容的 Transporter 构造函数。
+ */
+func NewFixURITLSTransporterWithObserver(observer InboundConnObserver) func(*config.Options) network.Transporter {
+	return func(options *config.Options) network.Transporter {
+		return newFixURITLSTransporter(options, observer)
+	}
+}
+
+func newFixURITLSTransporter(options *config.Options, observer InboundConnObserver) network.Transporter {
 	return &fixURITLSTransport{
 		readBufferSize:           options.ReadBufferSize,
 		network:                  options.Network,
@@ -340,6 +374,7 @@ func NewFixURITLSTransporter(options *config.Options) network.Transporter {
 		listenConfig:             options.ListenConfig,
 		OnAccept:                 options.OnAccept,
 		OnConnect:                options.OnConnect,
+		observer:                 observer,
 	}
 }
 
@@ -415,6 +450,7 @@ func (t *fixURITLSTransport) serve() error {
 			defer atomic.AddInt32(&t.active, -1)
 
 			var c network.Conn
+			negotiated := ""
 			if t.tls != nil {
 				tlsConn := tls.Server(conn, t.tls)
 				c = newFixURIHertzConn(NewFixURIConn(tlsConn))
@@ -422,8 +458,15 @@ func (t *fixURITLSTransport) serve() error {
 					_ = conn.Close()
 					return
 				}
+				negotiated = tlsConn.ConnectionState().NegotiatedProtocol
 			} else {
 				c = newFixURIHertzConn(conn)
+			}
+			// 连接生命周期以「握手成功」为起点、服务 goroutine 退出为终点：
+			// h2 的一条连接会承载多个请求，只能在连接粒度上配对 gauge。
+			if t.observer != nil {
+				t.observer(negotiated, true)
+				defer t.observer(negotiated, false)
 			}
 			if t.OnConnect != nil {
 				ctx = t.OnConnect(ctx, c)
@@ -497,6 +540,10 @@ func maybeH3ResetStream(c *app.RequestContext) bool {
 type InboundProtocolGuard struct {
 	protocol string // "http/1.1" / "http/1.0" / "http/2.0" / "h2" / "h3" / ""(未知)
 	conn     any    // 请求处理开始时捕获的连接(h1 为 *fixURIHertzConn/TlsConn)
+	// streamReset 记录本次 drop 是否真的经流级复位通道完成
+	// （h2 RST_STREAM / h3 CancelWrite）。与「关闭底层连接」区分开，
+	// 只有确实发出流级复位时才把请求计入 RST 指标。
+	streamReset bool
 }
 
 /**
@@ -606,16 +653,31 @@ func (g *InboundProtocolGuard) AbortForDrop(c *app.RequestContext, executor *dro
 	switch g.protocol {
 	case "h2", "h2c", "http/2.0", "http/2":
 		if maybeH2ResetStream(g, h2ErrCodeCancel) {
+			g.streamReset = true
 			return true
 		}
 	case "h3":
 		if maybeH3ResetStream(c) {
+			g.streamReset = true
 			return true
 		}
 	}
 	// 协议级通道不可用：关闭底层连接。h2 关闭整条共享连接是流级复位
 	// 失败后的最后手段；h3 关闭的是本机回环 TCP，由 h3 侧取消链路收尾。
 	return g.closeForDrop(executor, reason)
+}
+
+/**
+ * StreamResetIssued 报告最近一次 AbortForDrop 是否真的发出了流级复位。
+ *
+ * 只有 h2 的 RST_STREAM 与 h3 的 CancelWrite 才算流级复位；回落成
+ * 「关闭底层连接」不算——把两者计入同一个计数器会掩盖协议栈退化
+ * （例如 h2 连接被整条关闭而不是只复位命中的那条流）。
+ *
+ * @return 是否经流级复位通道完成终止。
+ */
+func (g *InboundProtocolGuard) StreamResetIssued() bool {
+	return g != nil && g.streamReset
 }
 
 /**

@@ -3,8 +3,10 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"My-OpenWaf/internal/core/action"
 )
@@ -65,6 +67,14 @@ type ProtectionConfig struct {
 	// 与上面两个 TEXT 字段同理不设 DB 默认值（MySQL Error 1101）。
 	SkipPathByPhase string `json:"skip_path_by_phase,omitempty" gorm:"column:skip_path_by_phase;type:text"`
 
+	// PhaseOrder 是检测阶段的执行顺序，取值必须是 phase 的 Name() 返回值。
+	// 空/nil 表示按 DefaultPhaseOrder() 执行（acl 在 anti_replay 之前，用户
+	// 放白/拉黑规则先于防重放生效；已持久化旧配置的 anti_replay 在前顺序
+	// 同样合法，见 ValidatePhaseOrder 的兼容语义）；
+	// 未知与重复项在读取时静默丢弃，未列出的阶段补到其默认前驱之后
+	// （见 GetPhaseOrder），漏配不会让某道检测整体失效。
+	PhaseOrder []string `json:"phase_order,omitempty"`
+
 	LoginMinPasswordLength int `json:"login_min_password_length"`
 	LoginMaxAttempts       int `json:"login_max_attempts"`
 	LoginLockoutMinutes    int `json:"login_lockout_minutes"`
@@ -114,6 +124,48 @@ type ProtectionConfig struct {
 	BrowserSignTTL int `json:"browser_sign_ttl"`
 	// BrowserSignAction 签名校验失败动作：observe / challenge / intercept。
 	BrowserSignAction string `json:"browser_sign_action"`
+
+	// DetectionMaxConcurrency 是单站点同时执行内置检测（当前接入 OWASP 阶段）
+	// 的请求数上限。0 表示不限制，存量配置行为不变。
+	//
+	// 超限请求最多等待 DetectionConcurrencyWaitMs 毫秒，等不到额度就按
+	// fail-open 放行检测，不会阻塞到客户端超时。取值超过
+	// MaxDetectionConcurrency 时按上限截断（见 EffectiveDetectionConcurrency）。
+	DetectionMaxConcurrency int `json:"detection_max_concurrency"`
+	// DetectionConcurrencyWaitMs 是超限请求等待检测额度的最长时间（毫秒）。
+	// 0 表示使用默认值 10ms；超过 MaxDetectionConcurrencyWaitMs 时按上限截断。
+	DetectionConcurrencyWaitMs int `json:"detection_concurrency_wait_ms"`
+
+	// WebSocketInspectionEnabled 启用 WebSocket 数据帧动态检测。
+	// 握手请求始终按普通 HTTP 请求走完整管道，不受该开关影响。
+	WebSocketInspectionEnabled bool `json:"websocket_inspection_enabled"`
+	// WebSocketResponseInspectionEnabled 启用服务端→客户端方向的帧检测。
+	WebSocketResponseInspectionEnabled bool `json:"websocket_response_inspection_enabled"`
+	// WebSocketResponseAction 是响应侧命中的处置动作：
+	// observe（默认，仅审计与计数，不中断连接）/ intercept。
+	WebSocketResponseAction string `json:"websocket_response_action"`
+	// WebSocketMaxFrameBytes 是单帧净荷的检测上限（字节）。
+	// 超过时按 WebSocketOverflowAction 处置；<=0 表示使用默认值。
+	WebSocketMaxFrameBytes int `json:"websocket_max_frame_bytes"`
+	// WebSocketMaxMessageBytes 是分片重组后单条消息的检测上限（字节）。
+	// 超过时按 WebSocketOverflowAction 处置；<=0 表示使用默认值。
+	WebSocketMaxMessageBytes int `json:"websocket_max_message_bytes"`
+	// WebSocketMaxFragments 是单条消息允许的最大分片数。
+	// 超过时按 WebSocketOverflowAction 处置；<=0 表示使用默认值。
+	WebSocketMaxFragments int `json:"websocket_max_fragments"`
+	// WebSocketOverflowAction 是超限处置策略：truncate（默认，截断检测后继续转发）/ block。
+	WebSocketOverflowAction string `json:"websocket_overflow_action"`
+	// WebSocketOriginCheck 启用 WebSocket 握手的 Origin 白名单校验。
+	//
+	// 默认 false 保持存量行为不变；站点级 websocket_origin_check 为 nil 时
+	// 继承本值（见 mergeProtection）。启用后，请求带 Origin 头且其 host
+	// 既非本站同源、也不在 WebSocketAllowedOrigins 内时拒绝握手。
+	WebSocketOriginCheck bool `json:"websocket_origin_check"`
+	// WebSocketAllowedOrigins 是全局允许的 Origin 列表（scheme://host[:port]）。
+	//
+	// 空列表表示只允许同源，拒绝一切跨站 Origin。站点级
+	// websocket_allowed_origins 为 nil 时继承本列表。
+	WebSocketAllowedOrigins []string `json:"websocket_allowed_origins"`
 }
 
 // BasicAuthCredentialsConfigured 报告归一化后的 Basic Auth 凭据是否完整。
@@ -140,6 +192,125 @@ func (p ProtectionConfig) ValidateRateLimits() error {
 		return errors.New("error rate limit requires a positive window and max")
 	}
 	return nil
+}
+
+// 检测并发闸门的取值边界。上限存在的意义是防止误配置把限额撑到
+// 事实上不限制，同时保证等待时长不会接近常见的网关超时。
+const (
+	// MaxDetectionConcurrency 是检测并发上限的最大可配置值。
+	MaxDetectionConcurrency = 4096
+	// MaxDetectionConcurrencyWaitMs 是超限等待时长的上限（毫秒）。
+	MaxDetectionConcurrencyWaitMs = 100
+	// DefaultDetectionConcurrencyWaitMs 是未配置时的等待时长（毫秒）。
+	DefaultDetectionConcurrencyWaitMs = 10
+)
+
+/**
+ * EffectiveDetectionConcurrency 返回归一化后的检测并发与等待时长。
+ *
+ * 与 GetPhaseOrder 同级：读取即归一化，调用方无需重复校验。
+ * limit 为 0 表示不限制，调用方应完全跳过闸门逻辑。
+ *
+ * @return limit 并发上限（0 表示不限制）；wait 超限请求的最长等待时长。
+ */
+func (p *ProtectionConfig) EffectiveDetectionConcurrency() (limit int, wait time.Duration) {
+	if p == nil {
+		return 0, 0
+	}
+	limit = p.DetectionMaxConcurrency
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > MaxDetectionConcurrency {
+		limit = MaxDetectionConcurrency
+	}
+	if limit == 0 {
+		return 0, 0
+	}
+	ms := p.DetectionConcurrencyWaitMs
+	if ms <= 0 {
+		ms = DefaultDetectionConcurrencyWaitMs
+	}
+	if ms > MaxDetectionConcurrencyWaitMs {
+		ms = MaxDetectionConcurrencyWaitMs
+	}
+	return limit, time.Duration(ms) * time.Millisecond
+}
+
+/**
+ * ValidateDetectionConcurrency 校验检测并发闸门的取值是否在可配置范围内。
+ *
+ * 运行时 EffectiveDetectionConcurrency 会对越界值静默截断，管理端必须按
+ * 同一组常量提前拒绝，否则 GET 回显值与实际生效值不一致。
+ *
+ * @return 越界时返回带字段名的错误；合法时返回 nil。
+ */
+func (p ProtectionConfig) ValidateDetectionConcurrency() error {
+	if p.DetectionMaxConcurrency < 0 || p.DetectionMaxConcurrency > MaxDetectionConcurrency {
+		return fmt.Errorf("detection_max_concurrency must be between 0 and %d", MaxDetectionConcurrency)
+	}
+	if p.DetectionConcurrencyWaitMs < 0 || p.DetectionConcurrencyWaitMs > MaxDetectionConcurrencyWaitMs {
+		return fmt.Errorf("detection_concurrency_wait_ms must be between 0 and %d", MaxDetectionConcurrencyWaitMs)
+	}
+	return nil
+}
+
+// WebSocket 帧检测配置的硬顶。数值必须与 internal/dataplane/websocket_inspect.go
+// 的 wsInspectionHardLimit / wsMaxFragmentsHardLimit 保持一致：数据面按这两个
+// 硬顶截断，管理端按同一口径拒绝，避免「回显值 ≠ 生效值」。
+const (
+	// MaxWebSocketInspectionBytes 是单帧/单消息检测上限的最大可配置值（16 MiB）。
+	MaxWebSocketInspectionBytes = 16 << 20
+	// MaxWebSocketFragments 是单条消息最大分片数的最大可配置值。
+	MaxWebSocketFragments = 1 << 16
+)
+
+/**
+ * NormalizeWebSocketResponseAction 归一化 WebSocket 响应方向动作。
+ *
+ * 空串等价于 observe（数据面默认仅审计不中断）；大小写与首尾空白按
+ * 数据面 wsInspectionPolicyForRuntime 的口径归一。
+ *
+ * @param value 配置的响应方向动作。
+ * @return 归一化后的动作；第二个返回值表示取值是否合法。
+ */
+func NormalizeWebSocketResponseAction(value string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "observe":
+		return "observe", true
+	case "block":
+		return "block", true
+	case "intercept":
+		return "intercept", true
+	case "drop":
+		return "drop", true
+	default:
+		return "", false
+	}
+}
+
+/**
+ * NormalizeWebSocketOverflowAction 归一化 WebSocket 超限处置策略。
+ *
+ * 空串等价于 truncate（截断检测后继续转发）；大小写与首尾空白按数据面
+ * wsInspectionPolicyForRuntime 的口径归一。
+ *
+ * @param value 配置的超限处置策略。
+ * @return 归一化后的策略；第二个返回值表示取值是否合法。
+ */
+func NormalizeWebSocketOverflowAction(value string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "truncate":
+		return "truncate", true
+	case "block":
+		return "block", true
+	case "intercept":
+		return "intercept", true
+	case "drop":
+		return "drop", true
+	default:
+		return "", false
+	}
 }
 
 // ValidateProtectionChallengeAction 校验全局质询动作白名单。
@@ -199,6 +370,19 @@ func DefaultProtectionConfig() ProtectionConfig {
 		ChallengeAction: "challenge",
 		// 反重放 Cookie 校验模式缺省为 standard：存量行为逐字节不变。
 		AntiReplayCookieMode: "standard",
+		// 检测并发闸门默认关闭（0 = 不限制）：请求并发由 Hertz 的连接模型
+		// 自然承载，存量部署不应因新增闸门出现排队或降级。
+		DetectionMaxConcurrency:    0,
+		DetectionConcurrencyWaitMs: DefaultDetectionConcurrencyWaitMs,
+		// WebSocket 数据帧检测默认开启：握手检测已覆盖 URL/头/Cookie，
+		// 帧检测补上跨帧与压缩载荷的盲区。
+		WebSocketInspectionEnabled:         true,
+		WebSocketResponseInspectionEnabled: true,
+		WebSocketResponseAction:            "observe",
+		WebSocketMaxFrameBytes:             1 << 20,
+		WebSocketMaxMessageBytes:           1 << 20,
+		WebSocketMaxFragments:              128,
+		WebSocketOverflowAction:            "truncate",
 	}
 }
 
@@ -345,18 +529,19 @@ func (p *ProtectionConfig) SetOWASPRulesConfig(config map[string]interface{}) {
 }
 
 // skipPathPhaseKeys 是允许配置路径跳过的 phase 名集合。
-// 每个键逐字符取自对应 phase 的 Name() 返回值；signature 与 custom 不在其中，
-// 因为它们是用户自建规则，直接停用规则本身即可，无需再加一层跳过。
+// 键一律引用阶段名常量，保证与 phase_order / 脚本白名单共用同一份词汇表；
+// signature 与 custom 不在其中，因为它们是用户自建规则，直接停用规则本身即可，
+// 无需再加一层跳过。
 var skipPathPhaseKeys = map[string]struct{}{
-	"ip_reputation": {},
-	"anti_replay":   {},
-	"acl":           {},
-	"lua_pre":       {},
-	"owasp_default": {},
-	"cve_detection": {},
-	"bot_detection": {},
-	"browser_sign":  {},
-	"rate_limit":    {},
+	PhaseNameIPReputation: {},
+	PhaseNameAntiReplay:   {},
+	PhaseNameACL:          {},
+	PhaseNameLuaPre:       {},
+	PhaseNameOWASPDefault: {},
+	PhaseNameCVEDetection: {},
+	PhaseNameBotDetection: {},
+	PhaseNameBrowserSign:  {},
+	PhaseNameRateLimit:    {},
 }
 
 // SkipPathPhaseKeys 返回允许配置路径跳过的 phase 名，按字典序排列，供校验与前端枚举使用。
@@ -431,6 +616,22 @@ func (p *ProtectionConfig) SetSkipPathByPhase(m map[string][]string) {
 		return
 	}
 	p.SkipPathByPhase = string(b)
+}
+
+/**
+ * GetPhaseOrder 返回归一化后的生效阶段顺序。
+ *
+ * 与 GetSkipPathByPhase 同级：读取即归一化，调用方拿到的顺序一定只含合法
+ * 阶段名、无重复、且覆盖全部 11 个阶段。未配置（nil/空）时返回默认顺序，
+ * 存量部署行为不变。
+ *
+ * @return 生效阶段顺序，长度恒为 11。
+ */
+func (p *ProtectionConfig) GetPhaseOrder() []string {
+	if p == nil {
+		return DefaultPhaseOrder()
+	}
+	return NormalizePhaseOrder(p.PhaseOrder)
 }
 
 // EscalationStepDef 是存放在 ProtectionConfig 中的 JSON 友好步骤定义。

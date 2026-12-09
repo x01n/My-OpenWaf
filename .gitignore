@@ -63,3 +63,5 @@ asttool
 log.txt
 1.txt
 frontend/out/
+opencode.json
+frontend/tsconfig.tsbuildinfo

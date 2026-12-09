@@ -165,7 +165,7 @@ sequenceDiagram
     KB-->>EN: "false ⇒ 整阶段不判定（强制 fail-open）"
     EN->>VM: "pool.get() 新建已沙箱化状态机"
     VM->>VM: "跑顶层 chunk → 取全局 handle"
-    VM->>KB: "ctx.kv.get/set/incr（计入 128 次 API 预算）"
+    VM->>KB: "ctx.kv.get/set/incr（独立 128 次 KV 预算）"
     VM-->>EN: "返回值 → decisionFromLua"
     EN-->>PH: "首个有判定；只改写则累积后带出"
     PH->>PH: "Normalize + IsValid，未知动作忽略"
@@ -299,6 +299,41 @@ stateDiagram-v2
 | 请求改写 / 响应改写 | 请求生效；响应忽略 | 请求忽略；响应生效 |
 | 典型用途 | 自定义限速、扫描器拦截、指纹分流、观察打点 | 误报放行、内置判定的二次决策 |
 
+`post` 之外还有 `response` 阶段（上游响应到手后、代理写回客户端前），它的判定来源与 `post` 相同：
+数据面在管道返回后把结果换算为中立视图挂到请求上下文，响应变换链再转成 `ctx.verdict` /
+`ctx.observe_hits`。因此「按检测结论改写响应」这类策略（observe 命中时追加标记头、命中拦截页时
+替换为自定义正文）在该阶段可写；它与 `post` 的区别只在于执行时机——`post` 还没有上游响应可读，
+`response` 能读到真实状态码与响应体，但无法再改变内置检测结论。
+
+#### WebSocket 帧级响应脚本
+
+`response` 阶段脚本同样作用于 WebSocket 的**服务端→客户端方向消息**（按消息边界检测，分片已重组、
+permessage-deflate 已解压）。帧路径没有真实 HTTP 响应，脚本看到一份伪响应视图：
+
+| 字段 | 取值 |
+|------|------|
+| `ctx.response.status_code` | 恒为 `101`（表达「已升级」） |
+| `ctx.response.content_type` | 恒为 `application/websocket` |
+| `ctx.response.body` | 解压后的消息净荷；超过样本上限时截断并置 `truncated=true` |
+| `ctx.response.content_length` | 截断前的原始净荷长度 |
+| `ctx.response.headers` | 空表（不伪造上游响应头） |
+| `ctx.path` / `ctx.method` / `ctx.verdict` / `ctx.observe_hits` | 与握手请求同源（握手阶段已挂载的判定） |
+
+裁决语义按站点的 `WebSocketResponseAction` 分档：
+
+- **默认（非 `intercept`/`block`/`drop`）**：脚本给出的终止动作一律降级为观察命中（`observe_hits`），
+  隧道继续转发，便于先观察后收紧。
+- **配置为 `intercept`/`block`/`drop`**：终止动作关闭隧道，其余消息原样转发。
+- **不得改帧内容**：状态码、响应体、响应头改写在此整体丢弃（帧已缓冲且重编码代价高），只有动作与说明生效。
+- **响应阶段不支持 `observe` 动作**（与普通 HTTP 响应管道同一份白名单）。表达「只观察」的方式是返回
+  `intercept` 且站点未开中断——此时自动降级为观察命中；直接返回 `observe` 会被计划校验收回并触发
+  JS 的 fail-closed，反而可能阻断隧道。
+
+执行顺序为 `JS response → Lua response → 内置检测`。内置链本身包含 `lua_pre`（11 阶段链的一部分），
+帧路径不额外屏蔽它，也不重复调用 Lua——`eng.Process` 只跑一次。JS 脚本失败按自身 `failure_mode`
+处理，且服从中断策略：未开中断时 fail-closed 同样降级为观察命中，不会绕过站点策略静默关链；Lua 侧
+沿用既有 fail-open 契约。
+
 同阶段按 `stage ASC, priority ASC, id ASC` 排序（`snapshot/lua.go:125-127`、
 `repository/plugin/lua_plugin.go:25-31`），数值小者先执行；`Evaluate` 返回**第一个给出判定**的脚本，
 之后不再执行；只改写不判定的脚本不结束阶段，改写被累积带出（`engine.go:212-262`）。
@@ -314,10 +349,11 @@ stateDiagram-v2
 
 ### ctx 字段与 KV 契约
 
-`ctx` 由 `buildContextTable` 构造（`api.go:45-99`），是当次请求的**只读副本视图**：改它既不影响
+`ctx` 由 `buildContextTable` 构造（`api.go:47-109`），是当次请求的**只读副本视图**：改它既不影响
 WAF 内部状态，也不影响转发给上游的请求。基础字段：`request_id`、`client_ip`、`method`、
 `path`（原始未解码）、`query`（原始未解码，不含 `?`）、`host`、`user_agent`、`site_id`（number）、
 `content_type`、`body`（最多 48 KiB，由 `handler.go:377` 的 `maxWAFBody` 截断）。
+`query` 与 `raw_query` 是同一串的两个键名（`raw_query` 与 JS 快照的 `request.raw_query` 对齐）。
 
 | 子表 / 字段 | 构造:行 | 说明 |
 |-------------|---------|------|
@@ -325,10 +361,36 @@ WAF 内部状态，也不影响转发给上游的请求。基础字段：`reques
 | `ctx.query_params` / `ctx.query_values` | `api.go:60-61` | 前者重复键保留首个值，后者按请求顺序保留全部值 |
 | `ctx.tls` | `api.go:63-68` | `version`/`ja3`（哈希，非原串）/`ja4`/`sni` |
 | `ctx.phase`、`ctx.action` | `api.go:71-72` | 仅 post 有值 |
-| `ctx.verdict` | `api.go:73-83` | `matched`/`phase`/`action`/`category`/`rule_id`/`rule_id_str`/`status_code`/`redirect_to`/`tags` |
+| `ctx.verdict` | `api.go:73-83` | `matched`/`phase`/`action`/`category`/`rule_id`/`rule_id_str`/`rule_name`/`rule_desc`/`match_desc`/`match_snippet`/`match_score`/`match_part`/`status_code`/`redirect_to`/`tags`。`match_score` 是 OWASP 累计风险分值（0 表示不适用），`match_part` 是命中部位（`url`/`body`/`header`/`cookie`/`all`）；两者与 JS 侧 `verdict.match_score`/`verdict.match_part` 同名，脚本按分值阈值或命中部位做二次决策时读取 |
+| `ctx.observe_hits` | `api.go:84` | 本次请求全部「仅观察命中」的数组，每项与 `ctx.verdict` 同形（共用 `verdictToTable`，键名逐一相同）。无命中时是空表，脚本用 `#ctx.observe_hits` 判定即可。条数上限 `pluginenv.MaxObserveHitsForScript`（16），与 JS 侧 `snapshot.observe_hits` 同源同上限。用途：「同类观察命中累计后升级拦截」这类聚合策略此前无法实现——脚本只能看到被内置终态覆盖的那一条；现在可遍历全部命中。数据面在管道结束后把 `ProcessResult.ObserveHits` 回填到 `ctx.ObserveHits`（`engine.go` 管道返回处），`luaVerdictViews` 拷贝 tags 后交给脚本，不与池化切片共享底层数组 |
 | `ctx.response` | `api.go:85-90` | 上游响应快照，敏感头渲染为 `[redacted]`（:109-111、:192-199） |
-| `ctx.config` / `ctx.runtime` / `ctx.metrics` | `api.go:92-94` | `runtime` 由宿主写：`stage`/`phase`/`request_id`（`lua_phase.go:191-200`） |
+| `ctx.config` / `ctx.runtime` / `ctx.metrics` | `api.go:92-94` | `runtime` 由宿主写：`stage`/`phase`/`request_id`/`server_version`，其中 `server_version` 与 `ctx.env.runtime.server_version` 同源（`lua_phase.go:208-218`、`response_stage_runtime.go:179-184`）。`config` / `metrics` 数据面当前不注入，恒为空表；预留给调用方注入（`lua_phase_test.go:312-320` 锁定该事实） |
+| `ctx.env` | `api.go:100` | 统一环境快照，七个顶层字段：`site`/`protection`/`tls`/`geo`/`ip_reputation`/`runtime`/`upstream`。站点与上游来自数据面环境快照，`runtime` 由各阶段视图覆盖阶段字段（`api.go:122-176`）。`runtime` 含 `stage`/`phase`/`request_id`/`server_version`/`unix_time`/`protocol`（`h1`/`h2`/`h3`）/`zero_rtt`（HTTP/3 0-RTT early data 标记，可重放，脚本对幂等但副作用敏感的接口做额外防护时读取；与 JS 侧 `env.runtime.zero_rtt` 同名）/`degraded_phases`（本次请求因检测并发额度不足而 fail-open 的阶段名数组，无降级时为空数组；与 JS 侧 `env.runtime.degraded_phases` 同名。脚本是降级发生时唯一能补位的环节：读到后可在 post / review / response 阶段对 body 做自建复核。`pre` 阶段读到的是此前已降级的阶段，`post`/`review`/`response` 读到完整清单；数据面在管道结束后用 `rules.WithDegradedPhases` 拷贝写回，不与环境共享池化底层数组）。`protection` 除五个开关外还带生效动作与限速参数：`owasp_action`/`cve_action`/`rate_limit_action`/`rate_limit_window`/`rate_limit_max`/`auto_ban_action`/`challenge_action`，与内置检测读同一份 `effectiveProtection` |
 | `ctx.kv` / `ctx.log` / `ctx.debug` | `api.go:95-97` | 跨请求状态；日志回调未知 level 按 info 记录 |
+| `ctx.base64` / `ctx.hex` / `ctx.url_encode` / `ctx.url_decode` | `codec.go:24-79` | 编解码工具：标准 base64、小写 hex、表单 URL 转义（空格→`+`）；非法输入解码返回 `nil` 而非报错，输入按 16 KiB 截断，调用计入 128 次 API 预算。与 JS 侧 `ctx.base64`/`ctx.hex`/`ctx.url_encode`/`ctx.url_decode` 同名同语义（`jsplugin/codec.go` 与 `quickjs_cgo.go:installCodec`） |
+| `ctx.crypto` | `codec_ext.go:buildCryptoTable` | `sha256` / `md5` / `hmac_sha256`，输出小写十六进制。参数缺失、非字符串/数字或输入超过 16 KiB 返回 `nil`（**不截断**：截断摘要与传入数据不对应，不能用于签名校验） |
+| `ctx.time` | `codec_ext.go:buildTimeTable` | `now()` 返回 Unix 秒整数；`format(unix, layout)` / `parse(layout, s)` 统一按 **UTC** 解释，`layout` 用 Go 参考时间写法（如 `2006-01-02 15:04:05`），最长 128 B。非整数/越界时间戳、超长或无法解析的输入返回 `nil` |
+| `ctx.regex` | `codec_ext.go:buildRegexTable` | `match(pattern, s)` 返回 boolean，`find(pattern, s)` 返回第一个完整匹配（空匹配如 `^` 返回 `""`，无匹配返回 `nil`）。底层是 Go **RE2**，无回溯；pattern 最长 512 B、文本最长 16 KiB，编译失败或超长返回 `false`/`nil`——只表示「未匹配或不可判定」，**不能当作安全结论** |
+| `ctx.random` | `codec_ext.go:buildRandomTable` | `hex(n)` 生成 n 字节随机数据的十六进制（n 必须是 1..64 的整数，输出 2n 个字符）；`uuid()` 生成 RFC 4122 v4。使用 `crypto/rand`，越界或熵读取失败返回 `nil` |
+| `ctx.json`（仅 Lua） | `codec_ext.go:buildJSONTable` | `encode(value)` / `decode(s)`，基于 `encoding/json`。空表编码为 `{}`，连续 1..n 整数键编码为数组；非法 JSON、函数/循环表、深度超限、单表 >256 项或单字符串 >16 KiB 返回 `nil`。`encode` 另有单次 4096 展开节点和 16 KiB 预计 JSON 总字节预算，见下文。**JS 侧不挂载 `ctx.json`**，直接使用 QuickJS 内建 `JSON.parse`/`JSON.stringify` |
+
+> **扩展工具接口的长度与预算语义**：`crypto` / `json` / `time` / `regex` 对输入长度敏感，超限时直接降级为 `nil`/`false`，不沿用 `base64`/`hex`/`url` 的 16 KiB 截断合同；截断摘要、失真 JSON 或在截断文本上匹配都会产生错误结论。`false`/`nil` 只表示「未匹配或不可判定」，不得当作「安全」。Lua 侧所有这些调用都计入 128 次宿主 API 预算，耗尽后静默降级。
+>
+> JS 侧对应工具挂在 `ctx.crypto` / `ctx.time` / `ctx.regex` / `ctx.random`，同名同语义，但 **JS 的 codec 不占 128 次预算**；JS 只有 `ctx.kv` 有 128 次调用预算，其余工具由脚本挂钟超时兜底。Lua 侧 `ctx.kv` 同样享有独立的 128 次预算，不与上述宿主工具共享——打满日志或编解码不会连带关掉 Redis 访问（`api.go` 的 `allow` / `allowKV`）。JS 不挂 `ctx.json`。Lua JSON 的非法 UTF-8 替换与字节边界有有界回归测试；正则等其他接口的非法 UTF-8 行为未在本轮验证。
+
+#### Lua JSON 编码的单次资源合同
+
+- `ctx.json.encode` 最多接受 **4096 个展开节点**和 **16 KiB（16,384 字节）预计 JSON 总量**，等于上限可成功，超过返回 `nil`。根、每个表及每个标量值每次访问都计一个节点；同一子表或字符串被多个表项引用时重复计费，不按表身份去重。对象键不另计节点，但计入字节。
+- 预计字节在遍历中、完整 Go 值图与最终 JSON 创建前累计，包含数组/对象括号、逗号、对象键及冒号、字符串引号和默认 `encoding/json` 转义：`<>&`、U+2028/U+2029、控制字符、引号/反斜杠、非法 UTF-8 替换均计入。数字按当前编码器的标量表示计长。数字键与字符串键归一化重名时，保守计入所有输入表项，不因后续 map 覆盖抵扣预算；因此预计量可大于最终 JSON。
+- 原限制保留：**每张表**最多 256 项（不是全局 256）、根从深度 0 开始且值深度超过 16 拒绝、单字符串/键最多 16 KiB；`decode` 的整段输入仍最多 16 KiB。每次 encode 仍只执行一次原有宿主 API 入口预算检查，准入后无论成功、超限还是取消只扣一次，不按展开节点扣 API 次数。
+- 编码在递归、表项遍历及字符串计费处协作式检查执行 context；取消返回 `nil`，外层继续遵守既有 `Script.Run` 超时/失败规则。**不承诺 Go 宿主回调、库内部表扫描或最终 Marshal 可被抢占**，也不改变失败时放行/拦截策略。
+- null/empty 语义不变：`encode(nil)` 成功返回字符串 `"null"`；`decode("null")` 为 Lua nil，与失败返回值相同。空数组解码后再编码为 `{}`，对象中的 null 字段会消失，含 null 的数组会丢失槽位并可能改按对象编码；该接口不保证这些结构无损往返。
+
+局部验证命令：
+
+```bash
+go test ./internal/waf/luaplugin -run '^(TestJSONEncodeBudget.*|TestCodecExtJSON(RoundTrip|Degrades))$' -count=1 -timeout=30s
+```
 
 `ctx.kv` 的五个成员是**普通函数不是方法，必须点号调用**；`ctx.kv:incr(...)` 会把表本身当第一参数
 传入，`CheckString(1)` 直接报错。
@@ -358,7 +420,8 @@ end
 `incr` 的窗口是**固定窗口**：`RedisKV.IncrContext` 执行一段脚本，只在自增结果为 1 时 `PEXPIRE`
 （`redis_kv.go:20-26`、`:188-204`），窗口从首次计数起算、期间不后移。旧文档「每次调用都重置过期时间、
 属空闲过期窗口」与该实现不符；`lua-examples/01-ip-rate-limit.lua` 的头注释同样沿用了这一错误说法，
-以代码为准。沙箱没有时钟（`os` 被禁），脚本无法自带时间桶，需要「每整点清零」请改用内置限速阶段。
+以代码为准。沙箱禁用了 `os`（没有 `os.time`），时间判断只能用 `ctx.time.now()` 的 Unix 秒；
+`ctx.kv.incr` 仍是固定窗口，需要「每整点清零」请改用内置限速阶段。
 
 降级优先于报错：后端不可用时所有 `kv.*` 返回 `nil`/`false`；宿主另有一道强制门禁——`Evaluate` 只在
 `ContextKVBackend.AvailableContext` 为真时执行脚本，执行期间转不可用则丢弃本次及后续判定
@@ -379,18 +442,21 @@ end
 | 字段 | 类型 | 上限 | 说明 |
 |------|------|:----:|------|
 | `action` | string | 64 B | 缺失或空串即不判定 |
-| `message` | string | 512 B | 进 `Result.MatchDesc`；含认证秘密词时整条丢弃 |
+| `message` | string | 512 B | 进 `Result.MatchDesc`；**不做内容嗅探**，凭据字样原样保留（脱敏由日志层负责） |
 | `redirect_to` | string | 2048 B | 仅 `redirect` 有意义，`safeRedirectTarget` 过滤外部地址与 CRLF |
-| `status_code` | number | 100..599 | 类型不符（如 `"302"`）静默忽略 |
-| `headers` | table | 32 项 / 名 256 B / 值 2048 B | 仅普通 Lua 终止拦截响应使用 |
-| `response_body` | string | 16 KiB | 非空时替换标准拦截页正文 |
+| `status_code` | number | 100..999 | 类型不符（如 `"302"`）静默忽略 |
+| `headers` | table | 128 项 / 名 256 B / 值 8 KiB | 仅普通 Lua 终止拦截响应使用 |
+| `response_body` | string | 48 KiB | 非空时替换标准拦截页正文 |
 | `tags` | table | 32 项 / 128 B | 只进 `action.Result.Tags`，无独立日志字段 |
 | `request` / `response` | table | 见改写一节 | 分别仅 `pre` / `post` 消费 |
 
-出沙箱前统一净化：`containsSensitiveDecisionText` 命中 `authorization`/`cookie`/`set-cookie`/`bearer`
-即丢弃该字段（`exec.go:382-390`）；`allowedDecisionHeader` 拒绝认证与会话头、逐跳头、`Content-Length`、
-`Location`（:394-403）；`ctx.log`/`ctx.debug` 的消息截断到 2 KiB 并把 CR/LF 换成空格，
-防止一条脚本日志伪造多行（:132-176）。动作名经 `action.Normalize` 归一化
+出沙箱前只做**有界化与结构校验，不做内容嗅探**：各字段按上表截断；响应头必须是通过
+`IsHTTPToken`、且不在 `pluginenv.forbiddenResponseHeaders`（`Content-Length`、`Transfer-Encoding`、
+逐跳头）中的头名，头值禁 CRLF（`exec.go` 的 `decisionFromTable`、`mutation.go` 的
+`allowedResponseHeader`），`Set-Cookie` 与 `Location` 允许脚本设置。`message`/`response_body`/`tags`
+里的凭据字样原样保留，与 jsplugin 一致——旧实现按 `cookie`/`bearer` 等字样整段丢弃，会把正常业务
+文案改写成空内容（契约测试 `TestDecisionKeepsSensitiveText`）。`ctx.log`/`ctx.debug` 的消息截断到
+2 KiB 并把 CR/LF 换成空格，防止一条脚本日志伪造多行（`exec.go:205-222`）。动作名经 `action.Normalize` 归一化
 （去空白、大写转小写、`block → intercept`、`log_only → observe`，`action.go:29-44`），
 仍不认识的动作按不判定处理（:73-86）——笔误不升级为误封。
 
@@ -439,12 +505,15 @@ function handle(ctx)
 end
 ```
 
-别名宽容但成对：`query` 是 `raw_query` 的别名，`set_headers` 与 `headers` 双向接受，
-`delete_headers` 支持数组 `{ "X-A" }` 与对象 `{ ["X-A"] = true }`（`mutation.go:55-91`、`:151-172`、
-`:216-266`）。资源上限与 JS 侧同组数值：体 16 KiB、单次 32 个头、头名 256 B、头值 2048 B
-（`mutation.go:22-33`）。保留头两侧各一张表：请求侧禁改 `host`、`content-length`、
-`transfer-encoding` 与逐跳头（`allowedRequestHeader`，:301-309）；响应侧另禁 `set-cookie`、`location`
-（`allowedDecisionHeader`，`exec.go:394-403`）。`path` 必须是单个 `/` 开头的站内相对路径，
+别名宽容但成对：顶层 `query` 与 `raw_query` 双向接受（JS 快照用 `raw_query` 承载同一串），
+`set_headers` 与 `headers` 双向接受，响应子表 `body` 与 `response_body` 双向接受
+（`response_body` 是 JS 响应计划的别名，规范键优先，同时出现不报冲突）。`delete_headers`
+支持数组 `{ "X-A" }` 与对象 `{ ["X-A"] = true }`（`mutation.go` 的
+`requestMutationFromTable`、`responseMutationFromTable`、`headerNamesFromValue`）。资源上限与 JS 侧同组数值：体 48 KiB、单次 128 个头、头名 256 B、头值 8 KiB
+（`mutation.go:17-27`、`pluginenv/limits.go:26-37`）。保留头两侧各一张表：请求侧禁改 `host`、`content-length`、
+`transfer-encoding` 与逐跳头（`allowedRequestHeader`，`mutation.go:326-329`）；响应侧禁改 `content-length`、
+`transfer-encoding` 与逐跳头，`set-cookie`/`location` 允许设置（`allowedResponseHeader`，`mutation.go:335-338`
+→ `pluginenv.forbiddenResponseHeaders`）。`path` 必须是单个 `/` 开头的站内相对路径，
 禁 `//` 前缀、`?#` 与控制字符（:317-331）；状态码越界不采纳。非法条目**逐项丢弃**、
 合法条目照常生效，整份改写不会让请求失败。
 
@@ -583,7 +652,7 @@ end
 | 1 | 扩 `RequestView`（Go 侧输入） | `exec.go:28-63` | 字段是宿主确定、脚本无法自报的 |
 | 2 | 在 `buildContextTable` 挂到 `ctx` | `api.go:45-99` | map 类走 `stringMapToTable`，自动获得 256 项与 16 KiB 截断 |
 | 3 | 敏感值与体积净化 | `api.go:101-115`、`exec.go:382-390` | `authorization`/`cookie` 类不外泄 |
-| 4 | 新增函数一律走 `budget.allow()` | `api.go:33-43`、`runtime.go:53` | 单次执行的宿主调用有 128 次上界 |
+| 4 | 新增宿主工具走 `budget.allow()`，KV 方法走 `budget.allowKV()` | `api.go:38-62`、`runtime.go:53` | 单次执行的宿主调用 128 次上界，KV 另有独立 128 次；共用 `allow()` 会让日志打满后 KV 静默失效 |
 | 5 | 若产生命中，扩 `Decision` 与 `decisionFromTable` | `runtime.go:78-108`、`exec.go:299-377` | 未识别字段静默忽略 |
 | 6 | 宿主消费侧显式处理新字段 | `lua_phase.go:101-131`、`engine.go:265-309` | `pre`/`post` 作用域写清 |
 | 7 | 需 KV 时扩 `ContextKVBackend` 而非 `KVBackend` | `runtime.go:148-169` | 不响应取消的后端按不可用处理 |
@@ -684,6 +753,8 @@ curl -s -X POST "{ADMIN}/api/v1/lua-plugins/validate" \
 CGO_ENABLED=1 go test -tags=quickjs ./internal/waf/luaplugin/... ./internal/snapshot/... ./internal/core/engine/...
 ```
 
+> QuickJS 原生后端必须同时满足 `CGO_ENABLED=1` 与 `-tags=quickjs`；默认（无 tag）构建落 `quickjs_stub.go`，其测试结果不能与原生后端混算。改动 JS 侧 `ctx.crypto`/`time`/`regex`/`random` 时，需额外执行 `go test -tags=quickjs ./internal/waf/jsplugin` 覆盖原生实现。
+
 **章节来源**
 - [internal/admin/system/luaplugin/lua_plugin.go:142-148](file://internal/admin/system/luaplugin/lua_plugin.go#L142-L148)
 - [internal/core/engine/engine.go:290-309](file://internal/core/engine/engine.go#L290-L309)
@@ -697,7 +768,7 @@ Lua 插件的能力被刻意限定在「读一份只读请求视图、做一次�
 编译原型）；`resetGlobals`/`scriptGlobalWhitelist` 已不存在，隔离由全新状态机保证；`ctx.kv.incr`
 走一段只在首次写入设过期的 Lua 脚本，是**固定窗口**而非空闲过期窗口；装载期除编译外还有隔离运行校验，
 报错脚本同样进不了执行集合。同时补齐旧版遗漏的输入面（`ctx.query_values`、`ctx.verdict`、
-`ctx.response`、`ctx.config`、`ctx.runtime`、`ctx.metrics`、`ctx.log`/`ctx.debug`）与 dry-run 的
+`ctx.response`、`ctx.env`、`ctx.config`、`ctx.runtime`、`ctx.metrics`、`ctx.log`/`ctx.debug`）与 dry-run 的
 `iterations` 及批量响应形态。下一步值得推进三项：给装载期校验失败加独立指标（目前只有列表接口能看见）、
 把 `ctx.kv` 后端可用性纳入 `/metrics`、为 `lua_post` 的非终止判定补一条可观测出口
 （现在 `post` + `observe` 完全无痕）。
@@ -713,12 +784,12 @@ Lua 插件的能力被刻意限定在「读一份只读请求视图、做一次�
 | 项 | 值 | 定义:行 |
 |----|:--:|---------|
 | 入口函数名 | `handle` | `exec.go:17` |
-| 默认超时 / 下限 / 上限 | 50 ms / 1 ms / 1000 ms | `runtime.go:45-47`、`admin:43` |
-| 脚本源码上限 | 256 KiB | `runtime.go:50` |
-| 宿主 API 调用上限 / map 表项 / 单值 | 128 / 256 项 / 16 KiB | `runtime.go:53-55` |
-| Lua 响应头值 / 响应体 / `ctx.log` 消息 | 4 KiB / 16 KiB / 2 KiB | `runtime.go:56-58` |
-| 判定 headers / tags / 表遍历 / 状态码区间 | 32 项（名 256、值 2048）/ 32 项 128 B / 128 / 100..599 | `runtime.go:62-72` |
-| 改写体 / 字段 / 头数 / 头值 | 16 KiB / 16 KiB / 32 / 2048 B | `mutation.go:22-33` |
+| 默认超时 / 下限 / 上限 | 50 ms / 1 ms / 1000 ms | `runtime.go:60-62`、`admin:43` |
+| 脚本源码上限 | 256 KiB | `runtime.go:65` |
+| 宿主 API 调用上限 / map 表项 / 单值 | 128 / 256 项 / 16 KiB | `runtime.go:68-70` |
+| Lua 响应头值 / 响应体 / `ctx.log` 消息 | 8 KiB / 48 KiB / 2 KiB | `runtime.go:70-72`（头值经 `pluginenv.MaxMutationHeaderValueBytes`） |
+| 判定 headers / tags / 表遍历 / 状态码区间 | 128 项（名 256、值 8 KiB）/ 32 项 128 B / 128 / 100..999 | `runtime.go:79-86`、`pluginenv/limits.go:17-37` |
+| 改写体 / 字段 / 头数 / 头值 | 48 KiB / 16 KiB / 128 / 8 KiB | `mutation.go:17-27`、`pluginenv/limits.go:26-37` |
 | KV 前缀（脚本侧 / 最终键） | `owaf:lua:` / `openwaf:owaf:lua:` | `api.go:18`、`redis_kv.go:16` |
 | KV 键长 / 值 / 默认 TTL / TTL 上限 | 256 B / 64 KiB / 5 min / 24 h | `api.go:22-29` |
 | 请求体可见上限 | 48 KiB | `handler.go:377` |
@@ -735,14 +806,21 @@ Lua 插件的能力被刻意限定在「读一份只读请求视图、做一次�
 
 | 维度 | Lua 策略插件 | QuickJS 插件 |
 |------|--------------|--------------|
-| 后端 | gopher-lua，纯 Go | QuickJS，需 `-tags=quickjs` 与 CGO（`types.go:16-30`） |
-| 阶段名 | `pre` / `post` | `request` / `response`（`store/js_plugin.go:11-12`） |
-| 默认超时 | 50 ms（`runtime.go:45`） | 10 ms（`types.go:45`） |
-| 源码上限 | 256 KiB | 256 KiB（`types.go:49`） |
-| 执行资源 | 每次新建状态机 | 有界执行槽，默认 4 槽、8 MiB 堆、512 KiB 栈（`types.go:37-43`） |
+| 后端 | gopher-lua，纯 Go | QuickJS，需 `CGO_ENABLED=1` 与 `-tags=quickjs`（`types.go:16-30`）；只设 `CGO_ENABLED=1` 仍落 `quickjs_stub.go` |
+| 阶段名 | `pre` / `post` | `request` / `post` / `response` / `review`（`store/js_plugin.go:11-18`、`types.go:48`、`ValidStage` 在 `types.go:55-58`）：`request` 在检测前可改写请求并短路；`post` 在全部内置检测后执行，可读到内置判定（用于误报放行与响应改写）；`response` 在上游响应到手后执行；`review` 是拦截复核入口，返回 allow 时放行已产生的拦截终态 |
+| 默认超时 | 50 ms（`runtime.go:60`） | 10 ms（`types.go:78`） |
+| 源码上限 | 256 KiB | 256 KiB（`types.go:82`） |
+| 执行资源 | 每次新建状态机；可用 `MY_OPENWAF_LUA_PLUGIN_POOL_SIZE`（1..256，引导参数）限制**同时存活**的状态机数，0/未设置表示不限流（历史行为）。状态机不可复用（标准库与 `_G` 是可变对象），实测创建成本约 55µs / 90KB / 374 次分配；达到上限时软等待一个脚本超时，仍无空位则该次脚本不判定并按 fail-open 放行 | 有界执行槽，默认 16 槽、8 MiB 堆、512 KiB 栈（`types.go:70`、`:74`、`:76`）；槽数可用 `MY_OPENWAF_JS_PLUGIN_POOL_SIZE`（1..256，引导参数）覆盖。槽满时请求软等待一个脚本超时，仍无空位才按 `failure_mode` 跳过 |
 | 失败语义 | 恒 fail-open | 脚本可选 `fail_open` / `fail_closed` |
-| 跨请求状态 | `ctx.kv`（Redis） | 无对应 KV 通道 |
+| 跨请求状态 | `ctx.kv`（Redis，五方法 + 独立 128 次 KV 预算，不与宿主工具共享） | `ctx.kv`（同一套五方法、同一键前缀 `owaf:lua:`、同样的 128 次调用预算） |
+| 脚本工具 | `ctx.json`/`crypto`/`time`/`regex`/`random`，全部计入 128 次宿主 API 预算 | `ctx.crypto`/`time`/`regex`/`random` 同名同语义；**无 `ctx.json`**（用内建 JSON），且 codec **不占** 128 次预算（JS 仅 `ctx.kv` 有 128 次预算） |
 | 响应改写落点 | proxy 链尾（最后消费） | proxy 链中，早于 Lua |
+
+QuickJS 侧另有两条与 Lua 不同、写脚本时必须知道的事实：
+
+- **没有 `console`**：宿主上下文只注入 `ctx.log(level, msg)` 与 `ctx.debug(msg)`，全包没有 `console` 注入点，日志一律走这两个回调（`quickjs_cgo.go:675-691`）。
+- **`ctx` 上的工具集**：`base64`/`hex`/`url_encode`/`url_decode`（`installCodec`，`quickjs_cgo.go:728`）与 `crypto`/`time`/`regex`/`random`（同函数内挂载）、`kv`（`installKV`，`quickjs_cgo.go:922`）；`JSON` 直接用 QuickJS 内建全局 `JSON.parse`/`JSON.stringify`，**不挂在 `ctx` 上**（`quickjs_cgo.go:709-717` 注释）。
+- **`review` 阶段只消费 `action` 与 `message`**：两侧的复核入口（`engine.go` 的 `reviewJS`/`reviewLua`）只读这两项，`set_headers`/`response_headers`/`request`/`response` 子表、`skip_phases`/`phase_order`/`phase_plan` 解析但不消费。复核放行后返回的是上游响应，改写应放在 `response` 阶段。
 
 **章节来源**
 - [internal/waf/jsplugin/types.go:16-49](file://internal/waf/jsplugin/types.go#L16-L49)

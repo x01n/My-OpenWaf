@@ -67,6 +67,15 @@ type Site struct {
 	// AntiReplayCookieMode 站点级 Cookie 校验模式三态覆盖；nil = 继承全局 ProtectionConfig。
 	AntiReplayCookieMode *string `json:"anti_replay_cookie_mode,omitempty" gorm:"default:null"`
 
+	// WebSocketOriginCheck 站点级 WebSocket 握手 Origin 校验三态覆盖：
+	// nil = 继承全局 ProtectionConfig.WebSocketOriginCheck；true/false = 覆盖启用/关闭。
+	WebSocketOriginCheck *bool `json:"websocket_origin_check,omitempty" gorm:"column:websocket_origin_check;default:null"`
+	// WebSocketAllowedOrigins 站点级 Origin 允许列表三态覆盖，以 JSON 数组文本存储：
+	// nil = 继承全局；"[]" = 显式空列表（只允许同源）；非空 = 覆盖该列表。
+	// 必须用 *string 而非 string：空串无法区分「继承」与「显式空列表」，
+	// 后者会把继承态误存成空配置（与 SkipPathByPhase 同口径）。
+	WebSocketAllowedOrigins *string `json:"websocket_allowed_origins,omitempty" gorm:"column:websocket_allowed_origins;type:text"`
+
 	// 站点级质询策略覆盖（nil = 继承全局 ProtectionConfig）。
 	// ChallengeAction 指定命中质询类动作时实际渲染的质询页类型；
 	// SiteCaptchaType 指定验证码渲染分支使用的验证码类型（math/click/slide/rotate）。
@@ -110,6 +119,10 @@ type Site struct {
 	// UpstreamTLSClientCertFP 是证书链 DER 的前 16 字节 SHA-256 十六进制指纹，
 	// 构建期与 DER/Key 一并预计算；"badpair" 为不可解析占位，空串为未配置。
 	UpstreamTLSClientCertFP string `gorm:"-" json:"-"`
+
+	// ForwardingRules 是站点级路径转发规则，JSON 数组文本（见 SiteForwardingRule）。
+	// 空串与 "[]" 等价（未配置）。不设 DB 默认值：MySQL 禁止 TEXT 列带 DEFAULT。
+	ForwardingRules string `gorm:"type:text" json:"forwarding_rules,omitempty"`
 
 	CacheEnabled    bool   `gorm:"default:false" json:"cache_enabled"`
 	CacheDefaultTTL int    `gorm:"default:0" json:"cache_default_ttl"`
@@ -280,14 +293,35 @@ type SiteCacheRule struct {
 	Regex *regexp.Regexp `json:"-" gorm:"-"`
 }
 
-// SiteForwardingRule 表示把某个子路径映射到专用上游的路径前缀路由规则。
-// 以 JSON 形式存放在 Site.ForwardingRules 中。
+// SiteForwardingRule 表示把某个路径前缀整体转发到专用上游的规则。
+// 以 JSON 数组形式存放在 Site.ForwardingRules 中。
+//
+// 匹配按路径段边界进行：/app 命中 /app 与 /app/x，不命中 /appx。
+// 命中后剥离前缀再拼接上游，即 /app/x?q=1 转发为 <upstream>/x?q=1；
+// 请求方法、查询串与请求体原样保留。
+//
+// 未设置（nil/空值）的上游字段继承站点级同名配置：
+//   - UpstreamHost 空串继承 Site.UpstreamHost；
+//   - UpstreamTLSSkipVerify nil 继承 Site.UpstreamTLSSkipVerify；
+//   - UpstreamTLSServerName 空串继承 Site.UpstreamTLSServerName；
+//   - mTLS 两字段均 nil 继承站点；均为空串表示显式不使用客户端证书；
+//     成对非空表示使用该 PEM 对（私钥在管理面 API 输出前脱敏）。
 type SiteForwardingRule struct {
 	ID         string   `json:"id,omitempty"`
 	Note       string   `json:"note,omitempty"`
 	PathPrefix string   `json:"path_prefix"`
 	Upstreams  []string `json:"upstreams"`
 	Enabled    bool     `json:"enabled"`
+
+	UpstreamHost             string  `json:"upstream_host,omitempty"`
+	UpstreamTLSSkipVerify    *bool   `json:"upstream_tls_skip_verify,omitempty"`
+	UpstreamTLSServerName    string  `json:"upstream_tls_server_name,omitempty"`
+	UpstreamTLSClientCertPEM *string `json:"upstream_tls_client_cert_pem,omitempty"`
+	UpstreamTLSClientKeyPEM  *string `json:"upstream_tls_client_key_pem,omitempty"`
+
+	// UpstreamTLSClientKeySet 是 API 输出派生字段：私钥已脱敏时为 true，
+	// 供前端提示「已配置私钥」并支持留空沿用。不参与持久化。
+	UpstreamTLSClientKeySet bool `json:"upstream_tls_client_key_set,omitempty"`
 }
 
 // SiteHeaderOp 表示施加在上游请求或下游响应上的单次 Header 操作。

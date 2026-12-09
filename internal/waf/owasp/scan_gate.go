@@ -359,6 +359,22 @@ func scanGateOf(s string) *scanGate {
 	return &scanGate{hits: scanGateM.MatchMask(s)}
 }
 
+// buildScanGateOnStack 在调用方提供的栈上存储构建目标扫描证据。
+//
+// 与 scanGateOf 逐语句等价（同样先确保统合自动机已初始化，再对目标执行
+// 一次统合扫描），唯一区别是证据结构由调用方的局部变量承载：只要调用方
+// 不把返回指针存储到堆上/跨目标复用，编译器即可把它保留在栈上，从而省掉
+// 每目标一次 144B 堆分配。
+//
+// @param buf 调用方栈上的证据存储（会被整体覆盖）。
+// @param s   目标串。
+// @return 指向 buf 的证据指针；仅在当前目标扫描期间有效。
+func buildScanGateOnStack(buf *scanGate, s string) *scanGate {
+	scanGateInit()
+	buf.hits = scanGateM.MatchMask(s)
+	return buf
+}
+
 // firstGate 返回调用方传入的统合扫描证据；未提供时按 s 现场构建。
 //
 // 调用方必须保证传入的 gate 是对同一目标串 s 构建的；生产路径中

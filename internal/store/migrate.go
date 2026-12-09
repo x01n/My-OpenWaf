@@ -115,6 +115,13 @@ func AutoMigrate(db *gorm.DB) error {
 		return err
 	}
 
+	// default_alpn 双写点合并：仅在 network_config 未显式设置时把
+	// tls_default_config 的旧值前移。该字段已不再被数据面读取，失败只记录
+	// 日志并继续启动，下次按幂等规则重跑。
+	if err := migrations.V16MergeTLSDefaultALPNIntoNetwork(db); err != nil {
+		slog.Warn("migrate tls default_alpn into network_config failed", slog.Any("err", err))
+	}
+
 	// V6 与 V11 同时依赖 legacy sites 表和 system_settings 标记表。
 	// 在表结构迁移之后再跑一次，可覆盖那些在「表结构迁移之前的数据迁移」
 	// 阶段还没有 system_settings 的旧库。

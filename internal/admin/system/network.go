@@ -40,13 +40,16 @@ type LogConfig struct {
 	AlsoStdout bool   `json:"also_stdout"` // 同时输出到控制台
 }
 
-// TLSDefaultConfig TLS 全局默认配置。
+/**
+ * TLSDefaultConfig TLS 全局默认配置。
+ *
+ * ALPN 已合并到 NetworkConfig.DefaultALPN：它同时决定 TLS 监听的协商顺序，
+ * 并与 HTTP/2、HTTP/3 开关同源，不再在 TLS 配置中保留第二份。
+ */
 type TLSDefaultConfig struct {
-	MinVersion               string `json:"min_version"`   // TLS10, TLS11, TLS12, TLS13
-	MaxVersion               string `json:"max_version"`   // TLS10, TLS11, TLS12, TLS13
-	CipherSuites             string `json:"cipher_suites"` // 逗号分隔
-	DefaultALPN              string `json:"default_alpn"`  // h2,h3,http/1.1
-	HasExplicitDefaultALPN   bool   `json:"has_explicit_default_alpn"`
+	MinVersion               string `json:"min_version"`       // TLS10, TLS11, TLS12, TLS13
+	MaxVersion               string `json:"max_version"`       // TLS10, TLS11, TLS12, TLS13
+	CipherSuites             string `json:"cipher_suites"`     // 逗号分隔
 	CurvePreferences         string `json:"curve_preferences"` // 逗号分隔
 	PreferServerCipherSuites bool   `json:"prefer_server_cipher_suites"`
 	SessionTicketsEnabled    bool   `json:"session_tickets_enabled"`
@@ -308,14 +311,22 @@ func GetTLSDefaultConfig(repo *repository.SystemSettingsRepo) app.HandlerFunc {
 	}
 }
 
-// UpdateTLSDefaultConfig 更新 TLS 全局默认配置。
+/**
+ * UpdateTLSDefaultConfig 更新 TLS 全局默认配置。
+ *
+ * default_alpn 已合并到 network-config：旧客户端若仍提交该字段会被 400 拒绝，
+ * 而不是静默忽略后继续保存，避免调用方误以为设置已生效。
+ */
 func UpdateTLSDefaultConfig(repo *repository.SystemSettingsRepo, reload func() error) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
+		if bodyHasJSONField(c.Request.Body(), "default_alpn") {
+			c.JSON(400, map[string]string{"error": "default_alpn 已合并到 network-config，请改用 POST /network-config 设置"})
+			return
+		}
 		var req struct {
 			MinVersion               *string         `json:"min_version"`
 			MaxVersion               *string         `json:"max_version"`
 			CipherSuites             *string         `json:"cipher_suites"`
-			DefaultALPN              *string         `json:"default_alpn"`
 			CurvePreferences         *string         `json:"curve_preferences"`
 			PreferServerCipherSuites *bool           `json:"prefer_server_cipher_suites"`
 			SessionTicketsEnabled    *bool           `json:"session_tickets_enabled"`
@@ -353,15 +364,6 @@ func UpdateTLSDefaultConfig(repo *repository.SystemSettingsRepo, reload func() e
 				return
 			}
 			cfg.CipherSuites = *req.CipherSuites
-		}
-		if req.DefaultALPN != nil {
-			if strings.TrimSpace(*req.DefaultALPN) == "" {
-				cfg.DefaultALPN = snapshotpkg.DefaultALPNForProtocolSwitches(true, true)
-				cfg.HasExplicitDefaultALPN = false
-			} else {
-				cfg.DefaultALPN = snapshotpkg.NormalizeALPNList(*req.DefaultALPN)
-				cfg.HasExplicitDefaultALPN = true
-			}
 		}
 		if req.CurvePreferences != nil {
 			cfg.CurvePreferences = *req.CurvePreferences
@@ -659,7 +661,6 @@ func loadTLSDefaultConfig(repo *repository.SystemSettingsRepo) TLSDefaultConfig 
 	cfg := TLSDefaultConfig{
 		MinVersion:               "TLS10",
 		MaxVersion:               "TLS13",
-		DefaultALPN:              snapshotpkg.DefaultALPNForProtocolSwitches(true, true),
 		CurvePreferences:         "X25519,CurveP256,CurveP384",
 		PreferServerCipherSuites: true,
 		SessionTicketsEnabled:    true,
@@ -670,9 +671,8 @@ func loadTLSDefaultConfig(repo *repository.SystemSettingsRepo) TLSDefaultConfig 
 		return cfg
 	}
 	var explicit struct {
-		DefaultALPN           *string `json:"default_alpn"`
-		SessionTicketsEnabled *bool   `json:"session_tickets_enabled"`
-		Allow0RTT             *bool   `json:"allow_0rtt"`
+		SessionTicketsEnabled *bool `json:"session_tickets_enabled"`
+		Allow0RTT             *bool `json:"allow_0rtt"`
 	}
 	_ = json.Unmarshal([]byte(val), &explicit)
 	_ = json.Unmarshal([]byte(val), &cfg)
@@ -682,11 +682,6 @@ func loadTLSDefaultConfig(repo *repository.SystemSettingsRepo) TLSDefaultConfig 
 	if strings.TrimSpace(cfg.MaxVersion) == "" {
 		cfg.MaxVersion = "TLS13"
 	}
-	if strings.TrimSpace(cfg.DefaultALPN) == "" {
-		cfg.DefaultALPN = snapshotpkg.DefaultALPNForProtocolSwitches(true, true)
-	}
-	cfg.DefaultALPN = snapshotpkg.NormalizeALPNList(cfg.DefaultALPN)
-	cfg.HasExplicitDefaultALPN = explicit.DefaultALPN != nil && strings.TrimSpace(*explicit.DefaultALPN) != ""
 	if strings.TrimSpace(cfg.CurvePreferences) == "" {
 		cfg.CurvePreferences = "X25519,CurveP256,CurveP384"
 	}
@@ -701,36 +696,49 @@ func loadTLSDefaultConfig(repo *repository.SystemSettingsRepo) TLSDefaultConfig 
 }
 
 func marshalTLSDefaultConfigForStorage(cfg TLSDefaultConfig) ([]byte, error) {
-	var defaultALPN *string
-	if cfg.HasExplicitDefaultALPN && strings.TrimSpace(cfg.DefaultALPN) != "" {
-		defaultALPN = &cfg.DefaultALPN
-	}
 	var allow0RTT *bool
 	if cfg.HasExplicitAllow0RTT {
 		value := cfg.Allow0RTT
 		allow0RTT = &value
 	}
 	return json.Marshal(struct {
-		MinVersion               string  `json:"min_version"`
-		MaxVersion               string  `json:"max_version"`
-		CipherSuites             string  `json:"cipher_suites"`
-		DefaultALPN              *string `json:"default_alpn,omitempty"`
-		CurvePreferences         string  `json:"curve_preferences"`
-		PreferServerCipherSuites bool    `json:"prefer_server_cipher_suites"`
-		SessionTicketsEnabled    bool    `json:"session_tickets_enabled"`
-		Allow0RTT                *bool   `json:"allow_0rtt,omitempty"`
-		SelfSignedOnIP           bool    `json:"self_signed_on_ip"`
+		MinVersion               string `json:"min_version"`
+		MaxVersion               string `json:"max_version"`
+		CipherSuites             string `json:"cipher_suites"`
+		CurvePreferences         string `json:"curve_preferences"`
+		PreferServerCipherSuites bool   `json:"prefer_server_cipher_suites"`
+		SessionTicketsEnabled    bool   `json:"session_tickets_enabled"`
+		Allow0RTT                *bool  `json:"allow_0rtt,omitempty"`
+		SelfSignedOnIP           bool   `json:"self_signed_on_ip"`
 	}{
 		MinVersion:               cfg.MinVersion,
 		MaxVersion:               cfg.MaxVersion,
 		CipherSuites:             cfg.CipherSuites,
-		DefaultALPN:              defaultALPN,
 		CurvePreferences:         cfg.CurvePreferences,
 		PreferServerCipherSuites: cfg.PreferServerCipherSuites,
 		SessionTicketsEnabled:    cfg.SessionTicketsEnabled,
 		Allow0RTT:                allow0RTT,
 		SelfSignedOnIP:           cfg.SelfSignedOnIP,
 	})
+}
+
+/**
+ * bodyHasJSONField 判断 JSON 请求体是否出现指定顶层字段。
+ *
+ * 仅用于识别已合并/废弃的字段并显式拒绝，解析失败按「未出现」处理，
+ * 交由后续 BindJSON 给出统一的格式错误。
+ *
+ * @param body 原始请求体。
+ * @param field 顶层字段名。
+ * @return 字段是否存在。
+ */
+func bodyHasJSONField(body []byte, field string) bool {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return false
+	}
+	_, ok := raw[field]
+	return ok
 }
 
 /**

@@ -211,6 +211,16 @@ func checkDangerousPathExceptCisco(path string) (OWASPHit, bool) {
 		return OWASPHit{Category: CatDeserial, RuleID: "owasp:path:004", Score: 6,
 			Desc: "Apache OFBiz webtools 远程代码执行端点"}, true
 	}
+	// path:019 Apache OFBiz ProgramExport Groovy 执行端点（CVE-2023-51467）：
+	// 黑样本统一以 /webtools/control/forgotPassword/../ProgramExport 访问，
+	// 借点段绕过 Servlet 映射；白侧同一端点的目录探测不带点段，故要求
+	// 路径同时含 ProgramExport 与 ./ 或 ../。
+	if containsASCIIFold(path, "/webtools/control/") &&
+		containsASCIIFold(path, "programexport") &&
+		(strings.Contains(path, "/../") || strings.Contains(path, "/./")) {
+		return OWASPHit{Category: CatCmdInject, RuleID: "owasp:path:019", Score: 6,
+			Desc: "Apache OFBiz ProgramExport 点段绕过"}, true
+	}
 	if containsASCIIFold(path, "/rest/tinymce/1/macro/preview") {
 		return OWASPHit{Category: CatExprLang, RuleID: "owasp:path:005", Score: 6,
 			Desc: "Confluence OGNL 注入端点"}, true
@@ -263,6 +273,14 @@ func checkDangerousPathExceptCisco(path string) (OWASPHit, bool) {
 	if containsASCIIFold(path, "/service/extdirect") {
 		return OWASPHit{Category: CatCmdInject, RuleID: "owasp:path:017", Score: 5,
 			Desc: "ExtDirect 远程代码执行端点"}, true
+	}
+	// Nexus IQ Server 匿名方法调用端点：/api/v1/method.callAnon/<action>。
+	// 匿名方法只应承载只读查询，攻击者用它触发 sendForgotPasswordEmail
+	// 一类敏感动作（账号接管的前置步骤）。正常业务不会把 callAnon 放在
+	// 路径段里。全量语料黑 17 / 白 0。
+	if containsASCIIFold(path, "/method.callanon/") {
+		return OWASPHit{Category: CatCmdInject, RuleID: "owasp:path:020", Score: 6,
+			Desc: "匿名方法调用端点探测"}, true
 	}
 	return OWASPHit{}, false
 }

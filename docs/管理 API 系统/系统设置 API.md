@@ -174,7 +174,6 @@ class TLSDefaultConfig {
 +string min_version
 +string max_version
 +string cipher_suites
-+string default_alpn
 +string curve_preferences
 +bool prefer_server_cipher_suites
 +bool session_tickets_enabled
@@ -374,7 +373,7 @@ end
 | `POST /settings/:key/update` | `value` | body | string | 是 | 缺 `value` 键按空串处理 |
 | `POST /reload` | — | — | — | — | 无请求体 |
 | `POST /network-config` | 7 字段 | body | 混合 | 否 | `default_alpn` 未显式给出时按 HTTP/2、HTTP/3 开关派生 |
-| `POST /tls-config` | 9 字段 | body | 混合 | 否 | `allow_0rtt` 为指针，未提供即不落值 |
+| `POST /tls-config` | 8 字段 | body | 混合 | 否 | `allow_0rtt` 为指针，未提供即不落值；携带 `default_alpn` 返回 400，该字段已迁至 `network-config` |
 | `POST /http2-config` | 12 字段 | body | int/bool | 是 | 逐项区间校验，越界 400 |
 | `POST /redis-config` | `enabled`/`addr`/`password`/`db` | body | 混合 | 否 | `password` 缺省表示不改写；会先连通性探测 |
 | `POST /log-config` | `level`/`file_path`/`also_stdout` | body | 混合 | 否 | 不触发 reload |
@@ -460,7 +459,7 @@ end
 | `http3_enabled` | `true` | 参与 ALPN 派生；关闭时 `http3_bind` 不生效 |
 | `http3_bind` | `:443` | 为空或非法时回落 `:443` |
 | `http3_per_port_enabled` | `false` | — |
-| `default_alpn` | 由开关派生 | 未显式提供时 `DefaultALPNForProtocolSwitches(http2, http3)` |
+| `default_alpn` | 由开关派生 | 仅存于 `network_config`；未显式提供时 `DefaultALPNForProtocolSwitches(http2, http3)`，同时决定 TLS 监听协商顺序 |
 | `default_network` | `tcp` | 非法值归一化失败回落 `tcp` |
 | `min_version` / `max_version` | `TLS10` / `TLS13` | 空串回落同名默认 |
 | `curve_preferences` | `X25519,CurveP256,CurveP384` | 空串回落 |
@@ -476,8 +475,8 @@ end
 | `max_upload_buffer_per_stream` | 262144 | `256 << 10` |
 | `max_header_bytes` | 1048576 | `1 << 20` |
 | `max_header_fields` | 100 | — |
-| `max_handlers` | 0 | 0 表示不限制 |
-| `max_queued_control_frames` | 10000 | — |
+| `max_handlers` | 0 | 0 表示不限制；>0 时限制注册了 h2 协议栈的监听上同时运行的请求处理数（上游 `MaxHandlers` 未实现，由数据面闸门承担）：超限先按同值深度排队，队满立即 503 并计入 `openwaf_dataplane_http2_handlers_rejected_total`（该 503 不进入 `requests_total`/访问日志）；WebSocket/CONNECT 隧道在整个隧道期间占用一个名额 |
+| `max_queued_control_frames` | 10000 | 上游 http2 实现固定为 10000，配置不生效 |
 | `level`（日志） | 取进程当前级别 | 空串回落 `logger.GetLevel()` |
 
 **章节来源**
@@ -629,7 +628,7 @@ AU --> ACCT["repository/authn/admin_account.go"]
 | 改 `jwt_secret` 返回 404 | 内部键读取也被屏蔽 | 该键不经 API 管理，属启动期解析 |
 | 设置保存成功但行为没变 | reload 失败 | 看响应是否 `config applied but reload failed`，再 `POST /reload` 复现 |
 | 多节点只有一台生效 | Redis 未配置或广播超时 | 检查 `redis-config` 的 `enabled` 与 `password_set` |
-| `tls-config` 保存报 400 | HTTP/2 或版本参数越界 | 按 `must be between` 文本调整区间 |
+| `tls-config` 保存报 400 | HTTP/2 或版本参数越界，或携带了已合并的 `default_alpn` | 按 `must be between` 文本调整区间；`default_alpn` 改用 `POST /network-config` |
 | 日志级别改了不生效 | `log-config` 不触发 reload | 该端点只落库，级别由进程读取 |
 | 导入备份后旧登录仍有效？ | 会话在数据面内存/Redis | 导入已内置撤销全部访问会话，若异常请核对日志 |
 | 最后一个 admin 无法降级 | 保护逻辑 | 先新建 admin 账号再降级 |

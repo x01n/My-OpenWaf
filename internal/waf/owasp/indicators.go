@@ -70,6 +70,34 @@ func init() {
 	}
 }
 
+// cleanPathCharSet / cleanPlainQueryCharSet 是路径与查询串「干净快路径」的
+// 字符类表。原实现按字节走 4~7 分支的 switch，改为 256 项定长查表：
+// 分类与跳转表等价，但每次比较从多次分支判断降为一次数组索引。
+// 表内容必须与对应 switch 的 case 集合逐字节一致，由
+// TestCleanTargetCharSetEquivalence 全 256 字节穷举校验。
+var cleanPathCharSet [256]bool
+var cleanPlainQueryCharSet [256]bool
+
+func init() {
+	for c := byte('a'); c <= 'z'; c++ {
+		cleanPathCharSet[c] = true
+		cleanPlainQueryCharSet[c] = true
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		cleanPathCharSet[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		cleanPathCharSet[c] = true
+		cleanPlainQueryCharSet[c] = true
+	}
+	for _, c := range []byte{'/', '-', '_', '.'} {
+		cleanPathCharSet[c] = true
+	}
+	for _, c := range []byte{'-', '_', '.', '=', '&'} {
+		cleanPlainQueryCharSet[c] = true
+	}
+}
+
 func isCleanTarget(s string) bool {
 	if len(s) > 256 {
 		return false
@@ -87,12 +115,7 @@ func isCleanPathTarget(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c >= 'a' && c <= 'z':
-		case c >= 'A' && c <= 'Z':
-		case c >= '0' && c <= '9':
-		case c == '/' || c == '-' || c == '_' || c == '.':
-		default:
+		if !cleanPathCharSet[s[i]] {
 			return false
 		}
 	}
@@ -109,11 +132,7 @@ func isCleanPlainQueryTarget(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c >= 'a' && c <= 'z':
-		case c >= '0' && c <= '9':
-		case c == '-' || c == '_' || c == '.' || c == '=' || c == '&':
-		default:
+		if !cleanPlainQueryCharSet[s[i]] {
 			return false
 		}
 	}
@@ -156,88 +175,20 @@ func isSuspiciousBase64PathSegment(segment string) bool {
 }
 
 func hasPlainTargetAttackKeyword(s string) bool {
+	set := plainTargetAttackNeedles
 	for i := 0; i < len(s); i++ {
-		switch lowerASCIIByte(s[i]) {
-		case '.':
-			if hasASCIIFoldAt(s, i, "..") || hasASCIIFoldAt(s, i, ".git") {
-				return true
-			}
-		case 'a':
-			if hasASCIIFoldAt(s, i, "alter") || hasASCIIFoldAt(s, i, "and1=1") {
-				return true
-			}
-		case 'b':
-			if hasASCIIFoldAt(s, i, "benchmark") || hasASCIIFoldAt(s, i, "boot.ini") {
-				return true
-			}
-		case 'c':
-			if hasASCIIFoldAt(s, i, "curl") {
-				return true
-			}
-		case 'd':
-			if hasASCIIFoldAt(s, i, "delete") || hasASCIIFoldAt(s, i, "drop") {
-				return true
-			}
-		case 'e':
-			if hasASCIIFoldAt(s, i, "etc/") {
-				return true
-			}
-		case 'i':
-			if hasASCIIFoldAt(s, i, "insert") {
-				return true
-			}
-		case 'j':
-			if hasASCIIFoldAt(s, i, "jndi") || hasASCIIFoldAt(s, i, "javascript") {
-				return true
-			}
-		case 'l':
-			if hasASCIIFoldAt(s, i, "localhost") || hasASCIIFoldAt(s, i, "ldap") {
-				return true
-			}
-		case 'm':
-			if hasASCIIFoldAt(s, i, "meta-inf") {
-				return true
-			}
-		case 'o':
-			if hasASCIIFoldAt(s, i, "onclick") ||
-				hasASCIIFoldAt(s, i, "onload") ||
-				hasASCIIFoldAt(s, i, "onerror") ||
-				hasASCIIFoldAt(s, i, "or1=1") {
-				return true
-			}
-		case 'p':
-			if hasASCIIFoldAt(s, i, "passwd") {
-				return true
-			}
-		case 's':
-			if hasASCIIFoldAt(s, i, "select") ||
-				hasASCIIFoldAt(s, i, "sleep") ||
-				hasASCIIFoldAt(s, i, "script") ||
-				hasASCIIFoldAt(s, i, "shell_exec") {
-				return true
-			}
-		case 't':
-			if hasASCIIFoldAt(s, i, "truncate") {
-				return true
-			}
-		case 'u':
-			if hasASCIIFoldAt(s, i, "union") || hasASCIIFoldAt(s, i, "update") {
-				return true
-			}
-		case 'w':
-			if hasASCIIFoldAt(s, i, "waitfor") ||
-				hasASCIIFoldAt(s, i, "whoami") ||
-				hasASCIIFoldAt(s, i, "wget") ||
-				hasASCIIFoldAt(s, i, "web-inf") ||
-				hasASCIIFoldAt(s, i, "win.ini") {
-				return true
-			}
-		case '_':
-			if hasASCIIFoldAt(s, i, "__") {
-				return true
-			}
-		case '1':
-			if hasASCIIFoldAt(s, i, "127.0.") || hasASCIIFoldAt(s, i, "169.254") {
+		first := lowerASCIIByte(s[i])
+		needles := set.byFirst[first]
+		// 最短 needle 也是 2 字节：末字节位置不可能匹配任何 needle。
+		if len(needles) == 0 || i+1 >= len(s) {
+			continue
+		}
+		second := lowerASCIIByte(s[i+1])
+		if set.pairMask[first][second>>6]&(1<<(second&63)) == 0 {
+			continue
+		}
+		for _, needle := range needles {
+			if hasASCIIFoldAt(s, i, needle) {
 				return true
 			}
 		}
@@ -481,6 +432,12 @@ var cmdIndicatorLiterals = []string{
 	"&&", ">>", "%00", "\x00", "\n", "\r",
 	"wget ", "curl ", "export -f", "env -i",
 	"<!--#", "cmd.exe", "powershell", "pwsh", "`",
+	// JSON 数组元素与裸文本目标不含 shell 分隔符，命令词本身必须能
+	// 放行族扫描：chmod +x /tmp/x（cmd:048）、busybox wget（cmd:052）。
+	"chmod ", "busybox ",
+	// 表单值目标 sleep 6（sysCmd=sleep%206 按 = 切开后的值）不含分隔符，
+	// 由规则 cmd:051 的数值锚点收窄，这里只负责放行族扫描。
+	"sleep ",
 }
 
 // cmdWordIndicatorLiterals 是必须与 shell 命令词同时出现才成立的包装器形态。
@@ -526,8 +483,88 @@ func hasCmdIndicator(s string, gate ...*scanGate) bool {
 	if strings.Contains(s, ">") && strings.Contains(s, "../") && hasCmdCommandWord(s) {
 		return true
 	}
+	// 可执行文件路径参数：exePath=/bin/bash&params=-c（Nexus CVE-2019-7238）。
+	// 正常业务不会把可执行文件路径放在查询参数里。
+	if hasExecutablePathParam(s) {
+		return true
+	}
+	// 参数值内嵌下载命令：ip=eth0 wget、x=foo curl http://。
+	// 该形态的命令词不在参数值开头，hasParamValueCommandWord 覆盖不到。
+	if hasEmbeddedFetchCommand(s) {
+		return true
+	}
 	// 包装器形态 + 命令词。
 	return g.hits.Intersects(&cmdWordIndicatorBits) && hasCmdCommandWord(s)
+}
+
+// hasExecutablePathParam 判断目标串是否含可执行文件路径参数。
+//
+// 判据是 exePath= 或 exe_path= 参数名（大小写不敏感）。Nexus
+// CVE-2019-7238 与同类命令执行 API 用该参数直接指定要执行的程序，
+// 正常业务不会把可执行文件路径放在查询参数里。
+//
+// @param s 检测目标串。
+// @return 是否存在可执行文件路径参数。
+func hasExecutablePathParam(s string) bool {
+	for _, needle := range []string{"exepath=", "exe_path="} {
+		for i := 0; i+len(needle) <= len(s); i++ {
+			if hasASCIIFoldAt(s, i, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// indexASCIIFoldFrom 从 offset 开始查找子串（ASCII 大小写不敏感）。
+//
+// @param s      源串。
+// @param offset 起始偏移。
+// @param sub    待查找子串。
+// @return 命中下标；未找到返回 -1。
+func indexASCIIFoldFrom(s string, offset int, sub string) int {
+	if offset < 0 {
+		offset = 0
+	}
+	for i := offset; i+len(sub) <= len(s); i++ {
+		if hasASCIIFoldAt(s, i, sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasEmbeddedFetchCommand 判断目标串参数值是否内嵌下载命令。
+//
+// 判据：wget/curl/tftp 以词边界出现，且其后是 URL、绝对路径、双引号
+// 编码的空格（+）、分隔符或串尾。D-Link testaction.cgi 把下载命令
+// 拼在合法参数值里（ip=eth0 wget），命令词不在参数值开头，
+// hasParamValueCommandWord 无法识别。
+//
+// @param s 检测目标串。
+// @return 是否存在内嵌下载命令。
+func hasEmbeddedFetchCommand(s string) bool {
+	for _, word := range []string{"wget", "curl", "tftp"} {
+		for i := 0; i+len(word) <= len(s); {
+			idx := indexASCIIFoldFrom(s, i, word)
+			if idx < 0 {
+				break
+			}
+			after := idx + len(word)
+			if idx > 0 && isCmdWordByte(s[idx-1]) {
+				i = after
+				continue
+			}
+			rest := s[after:]
+			if rest == "" || rest[0] == '+' || rest[0] == ' ' || rest[0] == '/' ||
+				rest[0] == '&' || rest[0] == ';' || rest[0] == '|' ||
+				hasASCIIFoldAt(rest, 0, "http://") || hasASCIIFoldAt(rest, 0, "https://") {
+				return true
+			}
+			i = after
+		}
+	}
+	return false
 }
 
 func hasCmdCommandWord(s string) bool {
@@ -639,12 +676,18 @@ func isShellCommandWord(s string, fold bool) bool {
 	if !fold {
 		return isShellCommandWordExact(s)
 	}
-	switch len(s) {
-	case 2, 3, 4, 5, 6, 7, 8:
-	default:
+	n := len(s)
+	if n < 2 || n > 8 {
 		return false
 	}
-	for _, w := range shellCommandWordsFold {
+	first := lowerASCIIByte(s[0])
+	if first < 'a' || first > 'z' {
+		return false
+	}
+	// 按长度与首字母分桶后，每个候选词只需比较同桶内的少量词。
+	// 旧实现按完整词表线性扫描，用户代理的每个单词都要跑 40 次长度比较，
+	// 是请求头干净判定里最热的一环。
+	for _, w := range shellCommandWordIndex[n][first-'a'] {
 		if equalASCIIFold(s, w) {
 			return true
 		}
@@ -652,12 +695,25 @@ func isShellCommandWord(s string, fold bool) bool {
 	return false
 }
 
+// shellCommandWordIndex 按「长度 + 首字母」为 fold 词集建索引。
+// 桶内仍保留 equalASCIIFold 比较，大小写不敏感语义不变。
+var shellCommandWordIndex = func() [9][26][]string {
+	var idx [9][26][]string
+	for _, w := range shellCommandWordsFold {
+		if len(w) < 2 || len(w) > 8 || w[0] < 'a' || w[0] > 'z' {
+			continue
+		}
+		idx[len(w)][int(w[0]-'a')] = append(idx[len(w)][int(w[0]-'a')], w)
+	}
+	return idx
+}()
+
 // isShellCommandWordExact 是 fold=false 的精确小写判定（原 isShellCommandWord 原体）。
 func isShellCommandWordExact(s string) bool {
 	switch len(s) {
 	case 2:
 		switch s {
-		case "id", "ls", "ps", "nc", "sh", "rm", "dd", "cp", "mv", "od", "wc":
+		case "cd", "id", "ls", "ps", "nc", "sh", "rm", "dd", "cp", "mv", "od", "wc":
 			return true
 		}
 	case 3:
@@ -696,7 +752,7 @@ func isShellCommandWordExact(s string) bool {
 
 // shellCommandWordsFold 是原 isShellCommandWordASCIIFold 的完整词集。
 var shellCommandWordsFold = []string{
-	"id", "ls", "ps", "nc", "sh", "rm",
+	"cd", "id", "ls", "ps", "nc", "sh", "rm",
 	"cat", "pwd", "php", "awk", "sed", "set", "ssh",
 	"wget", "curl", "bash", "echo", "ping", "perl", "ruby", "node", "java", "find", "grep",
 	"uname", "touch", "chmod", "chown", "mkdir", "sleep", "printf",
@@ -812,6 +868,8 @@ var webshellIndicatorLiterals = []string{
 	"php://", "data://text/", ">shell.",
 	// 其它语言入口。
 	"passthru", "subprocess", "invokefunction",
+	// AntSword 客户端的连接标识串（webshell:029 的必要条件）。
+	"androxgh0st",
 }
 
 // hasWebshellIndicator 判断目标串是否含有 WebShell 指示特征。
@@ -865,7 +923,14 @@ func hasPathTravIndicator(s string) bool {
 		strings.Contains(s, "..;") ||
 		strings.Contains(s, "web-inf") ||
 		strings.Contains(s, "meta-inf") ||
-		strings.Contains(s, "c$")
+		strings.Contains(s, "c$") ||
+		// 扫描器直接枚举部署机密文件（不带 ../），与 famPathTrav 同步。
+		strings.Contains(s, ".env") ||
+		strings.Contains(s, ".git/") ||
+		strings.Contains(s, ".svn/") ||
+		strings.Contains(s, ".ssh/") ||
+		strings.Contains(s, ".htpasswd") ||
+		strings.Contains(s, ".ds_store")
 }
 
 // owaspPatternGate 是单条规则的必要条件门。
@@ -944,6 +1009,29 @@ var owaspPatternGates = map[string]owaspPatternGate{
 	"owasp:graphql:006": {musts: []string{"query", ":"}},
 	"owasp:graphql:007": {musts: []string{"@", "(", "if", ":", "$"}},
 
+	// 命令注入长尾规则：正则由多分支与参数位置锚点构成，单次执行在长度
+	// 上百的目标上约 7-15µs。下面每条门的字面量都取自该正则的每个分支
+	// （或唯一的参数名分支），命中必然出现，因此门拒绝时正则必不命中；
+	// 门的判定宽于正则，只可能多跑正则，不会引入漏检。
+	// 037-041 的正则未加 (?i)，归一化后的小写目标用精确比较即可；042-046
+	// 的正则显式带 (?i)，门同步启用 fold，使「门拒绝 ⇒ 正则不命中」
+	// 不依赖调用方是否已完成小写归一化。
+	"owasp:cmd:037": {musts: []string{"="}, anyOf: []string{"whoami", "uname", "ifconfig", "netstat", "chmod", "chown", "mkdir", "export"}},
+	"owasp:cmd:038": {musts: []string{"="}, anyOf: []string{"id", "bash", "sh", "zsh", "dash", "cat", "ls", "pwd", "wget", "curl", "nc", "echo", "python", "perl", "php", "node", "java", "ps", "find", "grep", "sleep", "kill", "rm", "env"}},
+	"owasp:cmd:039": {musts: []string{"/"}, anyOf: []string{"bash", "sh", "zsh", "dash"}},
+	"owasp:cmd:040": {musts: []string{"|"}, anyOf: []string{"md5sum", "sha1sum", "sha256sum", "base64"}},
+	"owasp:cmd:041": {musts: []string{"echo", "//", ">"}},
+	"owasp:cmd:042": {anyOf: []string{"exepath", "exe_path", "executable", "cmdpath", "cmd_path", "interpreter"}, fold: true},
+	"owasp:cmd:043": {musts: []string{";"}, anyOf: []string{"ifconfig", "ipconfig", "id", "whoami", "uname", "hostname"}, fold: true},
+	"owasp:cmd:044": {anyOf: []string{"command=", "mdc="}, fold: true},
+	"owasp:cmd:045": {anyOf: []string{"exepath", "exe_path"}, fold: true},
+	"owasp:cmd:046": {musts: []string{"echo", "="}, fold: true},
+	"owasp:cmd:048": {musts: []string{"chmod", "/tmp/"}},
+	"owasp:cmd:049": {musts: []string{"wget", "/tmp/"}},
+	"owasp:cmd:051": {musts: []string{"sleep"}},
+	"owasp:cmd:052": {musts: []string{"busybox"}},
+	"owasp:cmd:053": {musts: []string{"../", ">"}, anyOf: []string{"ls", "id", "cat", "whoami", "pwd", "uname"}},
+
 	// CRLF / 响应拆分族：全部正则以「换行锚点 + 响应头或协议命令」为结构，
 	// 而族指示器含 location:/content-type:/fetch/quit 这类宽字面，会让整组
 	// 正则在没有任何换行输入的良性目标上反复执行。下面把每条正则的锚点
@@ -1010,6 +1098,56 @@ var owaspPatternGates = map[string]owaspPatternGate{
 	"owasp:sqli:041": {musts: []string{"("}, anyOf: []string{"cast", "convert"}},
 	"owasp:sqli:046": {musts: []string{"("}},
 	"owasp:sqli:047": {musts: []string{"*", "from"}},
+
+	// SQLi 盲注比较族：057/058 的正则都以「空白 + like|rlike|in」为结构，
+	// 066 以 and/or + true|false 为结构。这三条正则在长目标上是全语料最贵
+	// 的一批调用，而 Cookie 值中出现对应形态的比例不足 1%。
+	// 门只前置必要条件，判定比正则宽松，只可能多跑正则、不会少判。
+	"owasp:sqli:057": {check: hasWhitespaceLikeOrIn},
+	"owasp:sqli:058": {check: hasWhitespaceLikeOrIn},
+	"owasp:sqli:066": {anyOf: []string{"true", "false"}, fold: true},
+	// sleep/benchmark/waitfor 三选一是 003 的唯一入口（pg_sleep 含 sleep）；
+	// 该正则在中长目标上会触发回溯引擎，单次否定判定实测 255µs。
+	"owasp:sqli:003": {anyOf: []string{"sleep", "benchmark", "waitfor"}},
+
+	// 单条昂贵的非 SQLi 规则：正则都是「必含某个高危函数名 / 敏感文件名」，
+	// 字面量就是规则本身的入口，前移后绝大多数目标不再进入正则引擎。
+	"owasp:webshell:001":       {anyOf: []string{"eval", "assert", "system", "exec", "passthru", "popen", "proc_open"}},
+	"owasp:path_traversal:002": {anyOf: []string{"passwd", "shadow", "win.ini", "boot.ini"}},
+}
+
+// hasWhitespaceLikeOrIn 判断 s 中是否存在「ASCII 空白 + like|rlike|in」形态。
+//
+// sqli:057/058 的正则都要求 \s+(like|rlike|in)\s，故该形态是两条规则命中的
+// 必要条件。判定比正则宽松（大小写与 \v 也接受），只可能多放行、不会漏判；
+// 单次字节扫描约 20ns，相比微秒级的正则调用可忽略。
+//
+// rlike 分支必须显式处理：正则的 like|rlike 是并列分支，只认「空白 + like」
+// 会把 \s+rlike 的命中整类挡掉。
+//
+// @param s 归一化后的扫描目标。
+// @return 存在该形态时为 true。
+func hasWhitespaceLikeOrIn(s string) bool {
+	for i := 1; i < len(s); i++ {
+		switch s[i-1] {
+		case ' ', '\t', '\n', '\f', '\r', '\v':
+		default:
+			continue
+		}
+		j := i
+		if s[j]|0x20 == 'r' {
+			j++
+		}
+		if j+4 <= len(s) && s[j]|0x20 == 'l' && s[j+1]|0x20 == 'i' &&
+			s[j+2]|0x20 == 'k' && s[j+3]|0x20 == 'e' {
+			return true
+		}
+		// in 只在关键字起点判定：rlike 的尾部不是 in 形态的入口。
+		if j == i && j+2 <= len(s) && s[j]|0x20 == 'i' && s[j+1]|0x20 == 'n' {
+			return true
+		}
+	}
+	return false
 }
 
 func owaspPatternGatePass(p owaspPattern, s string) bool {
@@ -1368,15 +1506,24 @@ var owaspACFamilies = [famCount]acFamilyNeedles{
 			"x-aws-ec2-metadata", "localhost", "127.0.", "127.1", "::ffff:", "::1",
 			"0x7f", "0x7f000001", "0x0a0a0a0a", "unix:", "0177.0",
 			".nip.io", ".xip.io", ".sslip.io", "2130706433",
+			// 交互式带外（OAST）回连域名（ssrf:025）：这些域名只承载带外
+			// 数据外带验证，正常业务流量不会访问。
+			"oast.", "interact.sh", "burpcollaborator.net", "dnslog.cn", "ceye.io",
 		},
 	},
 	famPathTrav: {
-		// hasPathTravIndicator（indicators.go，11 条纯 OR）
+		// hasPathTravIndicator（indicators.go，17 条纯 OR）
 		name: "path_trav",
 		orNeedles: []string{
 			"..", "%2e%2e", "%252e", "%252f", "etc/", "/proc/",
 			"win.ini", "boot.ini", "..;", "web-inf", "meta-inf",
 			"c$", "admin$", "ipc$",
+			// 扫描器直接枚举部署机密文件（不带 ../），与
+			// hasPathTravIndicator 保持同步。
+			".env", ".git/", ".svn/", ".ssh/", ".htpasswd", ".ds_store",
+			// 站点备份归档规则 027 的前缀（该规则 hint 留空，由这里承担
+			// OR 门控）。
+			"backup.", "dump.", "db.", "www.",
 		},
 	},
 	famXXE: {
@@ -1414,12 +1561,20 @@ var owaspACFamilies = [famCount]acFamilyNeedles{
 	},
 	famTemplate: {
 		// hasTemplateInjectionIndicator（detectors_injection.go，14 条纯 OR +
-		// AND 链 constructor && ({{|${|<%)；三条括号标记也是纯 OR 项）
+		// AND 链 constructor && ({{|${|<%)；三条括号标记也是纯 OR 项）。
+		// `#set(` 是 Solr Velocity 模板注入（CVE-2019-17558）的指令前缀，
+		// 与 `#{` 同属 `#` 指令族，但语法不同不能互相覆盖。
 		name: "template",
 		orNeedles: []string{
 			"{{", "${", "<%", "__class__", "__proto__", "__subclasses__",
 			"__builtins__", "__import__", "getclass(", "java.lang.",
-			"process.env", "{php}", "$self.", "{dede:", "#{",
+			"process.env", "{php}", "$self.", "{dede:", "#{", "#set(",
+			// PbootCMS 单冒号标签与 vBulletin 模板条件标签：
+			// 两者都不含 {{/${/<% 等常见标记，必须单独纳入族指示符，
+			// 否则 famTemplate 会在 ssti:024/025 之前短路。
+			"{pboot:", "<vb:if",
+			// vBulletin 广告模板写入路由没有 <vb:if 标签，是独立入口。
+			"replaceadtemplate",
 		},
 		andLeft:  []string{"constructor"},
 		andRight: []string{"{{", "${", "<%"},
@@ -1455,6 +1610,9 @@ var owaspACFamilies = [famCount]acFamilyNeedles{
 			// PHP gadget 类名：Craft CMS 反序列化链（CVE-2023-41892）与
 			// ThinkPHP _method=__construct 过滤器注入的入口字面量。
 			"guzzlehttp", "__construct",
+			// .NET ObjectDataProvider 反序列化链（owasp:deser:020）的专属
+			// 类型名，与 hasDeserializationIndicator 保持同步。
+			"objectdataprovider",
 		},
 		gateOnly: []string{"o:", "s:"},
 	},
@@ -1472,6 +1630,10 @@ var owaspACFamilies = [famCount]acFamilyNeedles{
 			// 该类文本形态归 EL 族拦（owasp:el:014）。!! 双叹号缩写词在自然
 			// 语言与常见 URL/form 输入中不出现，误报可忽略，防总表负短路。
 			"!!",
+			// OGNL memberAccess 提权链（owasp:el:016）：链路本身不含任何
+			// EL 定界符，必须由这两个专属字面量放行族扫描，与
+			// hasELIndicator 保持同步。
+			"@ognl.", "#_memberaccess",
 		},
 	},
 	famGraphQL: {

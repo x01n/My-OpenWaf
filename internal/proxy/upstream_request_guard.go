@@ -53,6 +53,11 @@ func UpstreamRequestGuardSnapshot() UpstreamRequestGuardStats {
 /**
  * sanitizeUpstreamHeaders 就地删除无法通过 net/http 出站校验的请求头。
  *
+ * 只修改 map 本身，**不复用**传入头值切片的底层数组。头值切片可能来自
+ * 调用方注入的共享切片（例：security.RebuildOutboundForwardingHeaders 曾
+ * 直接挂上包级 []string{"http"}），就地压缩会让并发请求对同一地址读写。
+ * 因此正常路径完全不写：先判定该头是否含非法值，仅在需要删除时才新建切片。
+ *
  * @param header 待净化的出站请求头；就地修改。
  */
 func sanitizeUpstreamHeaders(header http.Header) {
@@ -75,7 +80,18 @@ func sanitizeUpstreamHeaders(header http.Header) {
 		if len(values) == 0 {
 			continue
 		}
-		kept := values[:0]
+		// 全合法是最常见路径：不写头值切片，也不额外分配。
+		hasInvalid := false
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				hasInvalid = true
+				break
+			}
+		}
+		if !hasInvalid {
+			continue
+		}
+		kept := make([]string, 0, len(values))
 		for _, value := range values {
 			if httpguts.ValidHeaderFieldValue(value) {
 				kept = append(kept, value)
@@ -89,7 +105,7 @@ func sanitizeUpstreamHeaders(header http.Header) {
 			if isSecurityRelevantOutboundHeader(name) {
 				droppedSecurityNames++
 			}
-		case len(kept) != len(values):
+		default:
 			header[name] = kept
 		}
 	}

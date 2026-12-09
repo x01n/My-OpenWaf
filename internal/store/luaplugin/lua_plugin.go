@@ -12,6 +12,8 @@ const (
 	LuaStagePre = "pre"
 	// LuaStagePost 在全部内置阶段之后执行，能读到内置判定并对误报放行。
 	LuaStagePost = "post"
+	// LuaStageResponse 在代理拿到上游响应之后执行，可阻断或改写响应。
+	LuaStageResponse = "response"
 )
 
 // LuaPlugin 是一段用户自定义的 Lua 策略脚本。
@@ -22,7 +24,7 @@ type LuaPlugin struct {
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
 	Name string `gorm:"size:128;not null" json:"name"`
-	// Stage 取 pre 或 post，见上方常量。
+	// Stage 取 pre、post 或 response，见上方常量。
 	Stage string `gorm:"size:16;not null;index" json:"stage"`
 	// Source 是 Lua 源码，必须定义全局函数 handle(ctx)。
 	//
@@ -46,5 +48,5 @@ func (LuaPlugin) TableName() string { return "lua_plugins" }
 
 // ValidLuaStage 报告 stage 取值是否受支持。
 func ValidLuaStage(stage string) bool {
-	return stage == LuaStagePre || stage == LuaStagePost
+	return stage == LuaStagePre || stage == LuaStagePost || stage == LuaStageResponse
 }

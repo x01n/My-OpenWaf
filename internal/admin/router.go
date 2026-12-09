@@ -157,6 +157,9 @@ func RegisterRoutes(h *server.Hertz, deps *Dependencies) {
 		readGroup.GET("/threat-intel-feeds", threatintel.ListThreatIntelFeeds(r.ThreatIntel))
 		readGroup.GET("/threat-intel-sync-logs", threatintel.ListThreatIntelSyncLogs(r.ThreatIntelSyncLog))
 		readGroup.GET("/lua-plugins", adminluaplugin.ListLuaPlugins(deps.Repos.LuaPlugin, deps.Snapshot))
+		// 脚本共享词汇（阶段白名单 / hook 规则 / runtime 环境字段），前端 Lua/JS
+		// 插件编辑器据此渲染说明；静态数据，无状态依赖。
+		readGroup.GET("/script-capabilities", system.GetScriptCapabilities())
 		// stats 是静态段，须与下面的 :id 共存；Hertz 路由树静态优先，
 		// 排列同 /security-events/stats（见 TestLuaPluginStatsRouteBeatsIDParam）。
 		readGroup.GET("/lua-plugins/stats", adminluaplugin.GetLuaPluginStats(deps.LuaEngine))
@@ -206,6 +209,7 @@ func RegisterRoutes(h *server.Hertz, deps *Dependencies) {
 
 		readGroup.GET("/admin-users", ListAdminUsers(r.AdminAccount))
 		readGroup.GET("/network-config", system.GetNetworkConfig(r.SystemSettings))
+		readGroup.GET("/network-params", system.GetNetworkParams(r.SystemSettings))
 		readGroup.GET("/tls-config", system.GetTLSDefaultConfig(r.SystemSettings))
 		readGroup.GET("/tls-cipher-suites", system.ListCipherSuites())
 		readGroup.GET("/http2-config", system.GetHTTP2Config(r.SystemSettings))
@@ -388,6 +392,7 @@ func RegisterRoutes(h *server.Hertz, deps *Dependencies) {
 		}))
 
 		adminGroup.POST("/network-config", system.UpdateNetworkConfig(r.SystemSettings, reload))
+		adminGroup.POST("/network-params", system.UpdateNetworkParams(r.SystemSettings, reload))
 		adminGroup.POST("/runtime-config/env-overrides", system.UpdateRuntimeConfigOverrides(r.SystemSettings, deps.DB, reload))
 		adminGroup.POST("/http2-config", system.UpdateHTTP2Config(r.SystemSettings, reload))
 		adminGroup.POST("/image-transform", system.UpdateImageTransformConfig(r.SystemSettings, reload))
@@ -473,13 +478,53 @@ func serveStaticFile(c *app.RequestContext, webFS fs.FS, path string) {
 	c.Data(200, adminweb.ContentType(resolvedPath), data)
 }
 
-/** acceptsGzip 判断请求头是否接受 gzip 编码。 */
+/**
+ * acceptsGzip 按 RFC 9110 判断 gzip 是否可接受，显式项优先于通配符。
+ * 重复项采用拒绝优先；非法权重视为拒绝，避免用通配符绕过显式拒绝。
+ */
 func acceptsGzip(header string) bool {
+	gzipSeen, gzipAllowed := false, true
+	wildcardSeen, wildcardAllowed := false, true
 	for _, part := range strings.Split(header, ",") {
-		token := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
-		if strings.EqualFold(token, "gzip") {
-			return true
+		coding, weight, hasWeight := strings.Cut(part, ";")
+		coding = strings.Trim(coding, " \t")
+		isGzip := strings.EqualFold(coding, "gzip")
+		if !isGzip && coding != "*" {
+			continue
+		}
+		allowed := true
+		if hasWeight {
+			weight = strings.Trim(weight, " \t")
+			allowed = len(weight) >= 2 && strings.EqualFold(weight[:2], "q=") && positiveEncodingQuality(weight[2:])
+		}
+		if isGzip {
+			gzipSeen = true
+			gzipAllowed = gzipAllowed && allowed
+		} else {
+			wildcardSeen = true
+			wildcardAllowed = wildcardAllowed && allowed
 		}
 	}
-	return false
+	if gzipSeen {
+		return gzipAllowed
+	}
+	return wildcardSeen && wildcardAllowed
+}
+
+/** positiveEncodingQuality 严格校验 RFC 9110 第 12.4.2 节的 qvalue，并判断其是否非零。 */
+func positiveEncodingQuality(value string) bool {
+	if len(value) == 0 || len(value) > 5 || (value[0] != '0' && value[0] != '1') {
+		return false
+	}
+	if len(value) > 1 && value[1] != '.' {
+		return false
+	}
+	positive := value[0] == '1'
+	for i := 2; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' || (value[0] == '1' && value[i] != '0') {
+			return false
+		}
+		positive = positive || value[i] != '0'
+	}
+	return positive
 }

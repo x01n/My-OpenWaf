@@ -5,6 +5,7 @@ import (
 
 	"gorm.io/gorm"
 )
+
 func V15MigrateAPIKeyOwner(db *gorm.DB) error {
 	if db == nil || !db.Migrator().HasTable("admin_api_keys") || !db.Migrator().HasTable("admin_accounts") {
 		return nil

@@ -287,6 +287,16 @@ type Config struct {
 	// AccessLogSamplingRate 是访问日志采样分母：N >= 1 时每 N 条普通成功请求记录一条。
 	// 带 WAF 动作或 4xx/5xx 的记录不受采样影响。0 表示全量记录。
 	AccessLogSamplingRate uint32
+	// JSPluginPoolSize 是 QuickJS 执行槽数量；0 表示由 jsplugin 使用内置默认值 16。
+	// 属引导参数：执行器在首次加载脚本时创建，改值需重启进程才生效。
+	JSPluginPoolSize int
+	// LuaPluginPoolSize 是同时存活的 Lua 脚本状态机上限；0 表示不限制。
+	//
+	// Lua 状态机不可复用（标准库与 _G 是可变对象），每请求创建实测约
+	// 55µs / 90KB，高并发下按 QPS 线性放大瞬时内存。默认 0 保持历史上的
+	// 不限流行为，显式配置后才启用闸门，避免既有部署因饱和跳过脚本而漏放。
+	// 属引导参数：引擎在装配期创建，改值需重启进程才生效。
+	LuaPluginPoolSize int
 
 	// CVE 检测配置。
 	CVE CVEConfig
@@ -374,6 +384,33 @@ func LoadConfigFromEnv() Config {
 			accessLogWarns = append(accessLogWarns, queueParseWarning("MY_OPENWAF_ACCESSLOG_SAMPLING", v, accessLogSampling))
 		} else {
 			accessLogSampling = uint32(n)
+		}
+	}
+
+	// QuickJS 执行槽容量：未设置时保持 0，由 jsplugin 包使用默认值 16。
+	// 上限 256 与 configoverride 注册表一致，避免一次装配出过多锁定 OS 线程
+	// 的槽（每槽一个运行时与一条线程）。非法值保留默认并产出告警。
+	jsPluginPoolSize := 0
+	jsPoolWarns := []string{}
+	if v := strings.TrimSpace(os.Getenv("MY_OPENWAF_JS_PLUGIN_POOL_SIZE")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 256 {
+			jsPoolWarns = append(jsPoolWarns, queueParseWarning("MY_OPENWAF_JS_PLUGIN_POOL_SIZE", v, "default 16"))
+		} else {
+			jsPluginPoolSize = n
+		}
+	}
+
+	// Lua 状态机并发上限：未设置时保持 0（不限制），与历史行为一致。
+	// 上限同样是 256：每台状态机实测约 90KB，256 台约 23MB 常驻上限。
+	luaPluginPoolSize := 0
+	luaPoolWarns := []string{}
+	if v := strings.TrimSpace(os.Getenv("MY_OPENWAF_LUA_PLUGIN_POOL_SIZE")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 256 {
+			luaPoolWarns = append(luaPoolWarns, queueParseWarning("MY_OPENWAF_LUA_PLUGIN_POOL_SIZE", v, "unlimited"))
+		} else {
+			luaPluginPoolSize = n
 		}
 	}
 
@@ -518,6 +555,8 @@ func LoadConfigFromEnv() Config {
 		CaptchaDir:                    strings.TrimSpace(os.Getenv("MY_OPENWAF_CAPTCHA_DIR")),
 		LogColor:                      logColorMode(strings.TrimSpace(os.Getenv("MY_OPENWAF_LOG_COLOR"))),
 		AccessLogSamplingRate:         accessLogSampling,
+		JSPluginPoolSize:              jsPluginPoolSize,
+		LuaPluginPoolSize:             luaPluginPoolSize,
 		Bot:                           botCfg,
 		CVE:                           cveCfg,
 		Drop:                          dropCfg,
@@ -526,7 +565,7 @@ func LoadConfigFromEnv() Config {
 		RequestDecompressionMaxBytes:  requestDecompressionMaxBytes,
 		ResponseDecompressionMaxBytes: responseDecompressionMaxBytes,
 		Queue:                         queueCfg,
-		QueueWarnings:                 append(append(queueWarns, decompressionWarns...), accessLogWarns...),
+		QueueWarnings:                 append(append(append(append(queueWarns, decompressionWarns...), accessLogWarns...), jsPoolWarns...), luaPoolWarns...),
 		HTTPTrace:                     httpTraceCfg,
 	}
 }

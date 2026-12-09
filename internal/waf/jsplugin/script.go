@@ -204,10 +204,40 @@ type Executor interface {
 	Execute(context.Context, *Script, RequestSnapshot) (MutationPlan, error)
 }
 
+// EnvExecutor 是支持统一环境注入的请求阶段执行器扩展。
+//
+// 数据面通过类型断言探测该接口：实现时用带 env 的入口，未实现时退回
+// Executor，两种后端因此可以并存，第三方执行器不升级也不会被破坏。
+type EnvExecutor interface {
+	ExecuteWithEnv(context.Context, *Script, RequestSnapshot, EnvView) (MutationPlan, error)
+}
+
 // ResponseExecutor 描述响应阶段脚本执行器的最小接口，便于未来接入其他后端。
 type ResponseExecutor interface {
 	ExecuteResponse(context.Context, *Script, ResponseSnapshot) (ResponseMutationPlan, error)
 }
 
+// EnvResponseExecutor 是支持统一环境注入的响应阶段执行器扩展。
+type EnvResponseExecutor interface {
+	ExecuteResponseWithEnv(context.Context, *Script, ResponseSnapshot, EnvView) (ResponseMutationPlan, error)
+}
+
+// PostExecutor 描述后置阶段脚本执行器的最小接口。
+//
+// 后置阶段在全部内置检测之后执行，与请求阶段共用请求快照与 MutationPlan
+// 契约，因此接口形状与 Executor 一致，只有阶段语义不同。
+type PostExecutor interface {
+	ExecutePost(context.Context, *Script, RequestSnapshot) (MutationPlan, error)
+}
+
+// EnvPostExecutor 是支持统一环境注入的后置阶段执行器扩展。
+type EnvPostExecutor interface {
+	ExecutePostWithEnv(context.Context, *Script, RequestSnapshot, EnvView) (MutationPlan, error)
+}
+
 var _ Executor = (*Engine)(nil)
 var _ ResponseExecutor = (*Engine)(nil)
+var _ EnvExecutor = (*Engine)(nil)
+var _ EnvResponseExecutor = (*Engine)(nil)
+var _ PostExecutor = (*Engine)(nil)
+var _ EnvPostExecutor = (*Engine)(nil)

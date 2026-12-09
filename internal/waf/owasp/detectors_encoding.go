@@ -251,7 +251,11 @@ func hasDeserializationIndicator(s string) bool {
 		// PHP gadget 类名：Craft CMS 反序列化链（CVE-2023-41892）与
 		// ThinkPHP _method=__construct 过滤器注入的入口字面量。
 		strings.Contains(s, "guzzlehttp") ||
-		strings.Contains(s, "__construct")
+		strings.Contains(s, "__construct") ||
+		// .NET ObjectDataProvider 反序列化链（owasp:deser:020）的专属类型名。
+		// 该类型只出现在 .NET 数据绑定 gadget 与攻击载荷中，普通 JSON 的
+		// "__type" 字段（如 GraphQL 内省）不含它。
+		strings.Contains(s, "objectdataprovider")
 }
 
 func hasPHPSerializedObjectIndicator(s string) bool {
@@ -380,7 +384,11 @@ func hasELIndicator(s string) bool {
 		strings.Contains(s, "classloader.resources") ||
 		// YAML 反序列化 RCE 载荷头（!!python/object/new:exec 等）：
 		// 双叹号在自然语言与常见 URL/form 输入中不出现，误报可忽略。
-		strings.Contains(s, "!!")
+		strings.Contains(s, "!!") ||
+		// OGNL memberAccess 提权链（owasp:el:016）：不含 ${ / #{ 等
+		// 定界符，必须由专属字面量放行，并与 famEL.orNeedles 保持同步。
+		strings.Contains(s, "@ognl.") ||
+		strings.Contains(s, "#_memberaccess")
 }
 
 var exprLangPatterns = []owaspPattern{
@@ -418,6 +426,12 @@ var exprLangPatterns = []owaspPattern{
 	// 避免把参数名探针计入误报。全语料黑 46 / 白 0（同前缀白样本
 	// 仅带 DefaultAssertionStatus，不含 resources）。
 	{regexp.MustCompile(`\bclass\s*\.\s*(?:module\s*\.\s*)?classloader\s*\.\s*resources`), 6, "owasp:el:015", "classloader.resources"},
+	// OGNL memberAccess 提权：Struts2 S2-045/S2-016 用
+	// `#_memberAccess=@ognl.OgnlContext@DEFAULT_MEMBER_ACCESS` 打开静态
+	// 方法调用，再用 @ognl.OgnlContext@ 取上下文。该链不含任何 EL 定界符，
+	// 只能靠专属字面量放行；全语料黑 103 / 白 5（白 5 均为完整 S2-045
+	// 载荷，属标签噪声，已被 %{# 规则拦截）。
+	{regexp.MustCompile(`#_memberaccess\s*=|@ognl\.ognlcontext@`), 6, "owasp:el:016", "#_memberaccess"},
 }
 
 func checkExprLang(s string, threshold int, gate *scanGate) (OWASPHit, bool) {
@@ -495,6 +509,13 @@ var deserialPatterns = []owaspPattern{
 	// ThinkPHP 5.x 的 _method=__construct 过滤器注入：表单值恰为 __construct。
 	// 该值是 PHP 魔术方法名，正常业务参数值不使用；全语料黑 13 / 白 0。
 	{regexp.MustCompile(`^__construct$`), 4, "owasp:deser:019", "__construct"},
+	// .NET ObjectDataProvider 反序列化链（ysoserial.net 的
+	// ObjectDataProviderGenerator 形态）：JSON 用 `__type` 指定具体类型，
+	// 再以 ObjectInstance/MethodName 调用任意方法。判据要求 `__type` 的值
+	// 落在 .NET 数据绑定/进程启动的命名空间内，普通 GraphQL 内省
+	// （"__type":"User"）与正常 .NET JSON 不命中。
+	// 全量语料黑 16 / 白 0；iter15 fn 5 条（Ufida T+ ajaxpro 端点）。
+	{regexp.MustCompile(`"__type"\s*:\s*"[^"]*(?:objectdataprovider|presentationframework|system\.windows)`), 6, "owasp:deser:020", "__type"},
 }
 
 func checkDeserialization(s string, threshold int, gate *scanGate) (OWASPHit, bool) {

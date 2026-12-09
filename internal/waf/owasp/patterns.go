@@ -175,6 +175,46 @@ var sqliPatterns = []owaspPattern{
 	// 以绕过按完整词匹配的检测器。尖括号不是 SQL 语法的一部分，正常取值不会
 	// 在关键字中间出现，故单条 5 分可直接达 mid 阈。
 	{regexp.MustCompile(`\b(?:un\s*<>\s*ion|sel\s*<>\s*ect|a\s*<>\s*nd)\b`), 5, "owasp:sqli:060", "<>"},
+	// SELECT 后直接算术表达式：`sql=select 547653*865674 as id`（泛微
+	// e-office getSelectAllId 注入）。正常业务不会把裸 select 加算术写在
+	// 参数里，datacon 黑白样本 6/0。
+	{regexp.MustCompile(`\bselect\s+\d+\s*[*+\-/]\s*\d+`), 5, "owasp:sqli:061", "select"},
+	// SELECT 敏感函数调用：`query=SELECT md5(207862524)`、
+	// `select concat(0x7e,version())`。正常搜索词不会带 SQL 函数调用形态，
+	// datacon 黑白样本 203/5（白侧 5 条经人工确认为攻击载荷误标）。
+	{regexp.MustCompile(`\bselect\s+(md5|sha1|sha2|concat|version|current_user)\s*\(`), 5, "owasp:sqli:062", "select"},
+	// MySQL 报错注入专属函数 GTID_SUBSET / GTID_SUBTRACT：只在 sqlmap
+	// 报错注入模板中出现，正常业务查询不会调用，datacon 黑白样本 8/2。
+	{regexp.MustCompile(`\bgtid_sub(?:set|tract)\s*\(`), 6, "owasp:sqli:063", "gtid"},
+	// MySQL 报错注入另一族 JSON_KEYS：datacon 黑白样本 2/0。
+	{regexp.MustCompile(`\bjson_keys\s*\(`), 6, "owasp:sqli:064", "json_keys"},
+	// 布尔盲注的恒真条件：where 子句后紧跟「数字=数字」比较。
+	// sqlmap 与 WordPress 扫描器以随机变量名 + where N=N + between 组合探测
+	// （logout.php?action=timeout (SeleCT ENcj wherE 7259=7259 AnD 3165 bETWeEn 7612)）。
+	// 正常业务查询不会把 where 与数值恒等式一起放进参数值。
+	// datacon 实测 fn 10 / fp 0（均含 select，已由 sqliIndicatorLiterals 放行）。
+	{regexp.MustCompile(`(?i)\bwhere\b[^&]{0,60}?\d+\s*=\s*\d+`), 5, "owasp:sqli:065", "where"},
+	// 布尔盲注的关键字常量：引号/括号闭合后接 and|or true|false。
+	// sb_category=') AND false-- -、') OR true-- - 是 phpBB 与
+	// WordPress 插件的固定注入模板。sqli:002 只认数字（' or 1），
+	// sqli:010/011 只认等值比较，两者都覆盖不到布尔常量形态。
+	// 全量语料白 0；真实增量 fn 7 条。
+	//
+	// 无 hint：and/or 与 true/false 均为二选一分支，不存在全分支
+	// 必然出现的字面量；廉价门控由 shouldScanSQLiPatternWithSignals
+	// 的 containsOr/containsAnd 信号位承担。
+	{regexp.MustCompile(`(?i)['")\s]\s*(?:and|or)\s+(?:true|false)\b`), 5, "owasp:sqli:066", ""},
+	// 反引号标识符等值比较：`')or`1`=`1`;-- -` 用反引号包裹列名，
+	// 绕过只认引号/数字的布尔等值规则。反引号在正常查询参数值里极少出现，
+	// 与 or 组合时是明确的注入构造。全量语料黑 5 / 白 0。
+	{regexp.MustCompile("['\"]?\\)?\\s*or\\s*`[^`]{1,20}`\\s*=\\s*`[^`]{1,20}`"), 6, "owasp:sqli:067", "`"},
+	// 堆叠查询的函数调用形态：`order=id;select(md5(999999999))`。sqlmap 在
+	// 参数值后追加 `;select(函数(...))` 构造堆叠/盲注子查询，关键字后紧接
+	// 左括号。sqli:004 的尾部断言是 `\s`，要求关键字后必须有空白，覆盖不到
+	// 该形态；sqli:006 又要求引号闭合，同样不命中。
+	// 全量语料黑 17 / 白 0（17 条全部来自 /api/experimental/patternfile 的
+	// `order=id;select(md5(...))`，此前仅 CVE 低风险规则 observe）。
+	{regexp.MustCompile(`;\s*select\s*\(`), 5, "owasp:sqli:068", "select"},
 }
 
 var webshellPatterns = []owaspPattern{
@@ -234,6 +274,11 @@ var webshellPatterns = []owaspPattern{
 	// shell_exec 裸词同样是一句话木马/命令执行探测的强特征：
 	// 攻击者常把 shell_exec 直接放进参数名或参数值等待被拼接执行。
 	{regexp.MustCompile(`\bshell_exec\b`), 4, "owasp:webshell:028", "shell_exec"},
+	// AntSword 客户端连接标志：`0x[]=androxgh0st` 是蚁剑默认配置里的
+	// 连接标识（`0x[]` 是它的参数名，`androxgh0st` 是内置示例密码）。
+	// 正常业务参数不会出现该串；全量语料黑 19 / 白 2，白侧两条同样是
+	// webshell 上传载荷（标签噪声）。
+	{regexp.MustCompile(`(?i)androxgh0st`), 9, "owasp:webshell:029", "androxgh0st"},
 }
 
 func checkWebshell(s string, threshold int, gate *scanGate) (OWASPHit, bool) {
@@ -758,6 +803,13 @@ func shouldScanSQLiPatternWithSignals(normalized string, p owaspPattern, signals
 		return signals.containsComment
 	case "owasp:sqli:054":
 		return signals.containsDoubleURLEncode
+	case "owasp:sqli:066":
+		// 布尔常量形态必然含 and 或 or，且必须存在引号/右括号闭合。
+		// 两项都是零分配的字节级判定，可把绝大多数目标挡在正则之前。
+		if !signals.containsOr && !signals.containsAnd {
+			return false
+		}
+		return strings.ContainsAny(normalized, "'\")")
 	default:
 		return true
 	}
@@ -1339,7 +1391,84 @@ var pathTravPatterns = []owaspPattern{
 	// 点段前缀绕过的 Java Web 配置访问（/.//WEB-INF、./WEB-INF）：
 	// 用 /./ 或 .// 替代 ../ 规避上级目录规则，是目录规范化的经典绕过。
 	// 全语料黑 17 / 白 0。
-	{regexp.MustCompile(`(?:^|/)\./+web-inf`), 5, "owasp:path_traversal:020", "web-inf"},
+	// 同一构造也用于系统文件（f=/./etc/./passwd）：Linux 下 /./etc/passwd
+	// 与 /etc/passwd 等价，必须按敏感落点处理。
+	//
+	// hint 必须是「全部 OR 分支都必然出现」的字面量：`./` 满足，而逐分支的
+	// `web-inf` 不是——填 web-inf 会让 etc/proc/root/windows 分支被必需
+	// 字面量门整体拦下（iter5 全量回归中 15 条 /./etc/./passwd 漏报即由此产生）。
+	{regexp.MustCompile(`(?:^|/)\./+(?:web-inf|etc[/\\]|proc[/\\]|root[/\\]|windows[/\\]|var[/\\]|tmp[/\\]|home[/\\])`), 5, "owasp:path_traversal:020", "./"},
+	// Qlik Sense 目录遍历：经 /resources/qmc/fonts/ 的上级目录跳转到 QRS
+	// 管理 API（CVE-2023-41266 类利用链）。全语料黑 6 / 白 0。
+	{regexp.MustCompile(`(?i)(?:\.\./)+(?:[a-z0-9._-]+/)*qrs/reloadtask`), 5, "owasp:path_traversal:021", ""},
+	// 报表服务文件参数穿越：Seeyon ReportServer 的 file_path/filePath 直接
+	// 接受上级目录，用于列目录或写入 JSP。全语料黑 12 / 白 0。
+	{regexp.MustCompile(`(?i)(?:filepath|file_path)=[^&]*?(?:\.\./)+`), 5, "owasp:path_traversal:022", ""},
+	// FortiGate fgt_lang 本地文件读取：lang 参数以 /../../ 形式指向
+	// data/config 下的设备配置文件（CVE-2018-13379 同源构造）。
+	// 全语料黑 3 / 白 0。
+	{regexp.MustCompile(`(?i)(?:^|[?&])lang=[^&]*(?:\.\./)+[^&]*data/config`), 5, "owasp:path_traversal:023", ""},
+	// 敏感部署配置直接访问：扫描器枚举 .env 及其备份/生产后缀。
+	// 与遍历规则不同，这类请求路径本身就是机密文件，不需要 ../。
+	//
+	// 深度必须限制在两级以内（/.env 或 /x/.env），深层路径
+	// （/services/db/.env）在前端仓库教程里大量出现，是纯误报来源
+	// （全语料深黑 1 / 白 159）。
+	//
+	// 本规则只覆盖根目录，保留全部后缀：/.env.production、/.env.prod
+	// 在根目录是纯黑形态（黑 34 / 白 0）。
+	//
+	// 2025 datacon 补充形态（均为根目录纯黑，白 0）：
+	//   - 下划线备份：/.env_bak、/.env_old（黑 3）；
+	//   - 框架本地覆盖：/.env.prod.local、/.env.production.local、
+	//     /.env.development.local（黑 16）。仅收这三个取值：dev.local、
+	//     stage.local 在白侧各 1 条；
+	//   - 样例文件：/.env.sample.php（黑 1）。
+	// 尾部空格（/.env.development%20 等）白 3 / 黑 2，净负，故不容忍。
+	{regexp.MustCompile(`(?i)^/\.env(?:\.(?:bak|backup|old|save|swp|orig|production|prod|stage|development|config|project|log|asp)|_(?:bak|old)|\.(?:prod|production|development)\.local|\.sample\.php)?$`), 5, "owasp:path_traversal:024", ".env"},
+	// 版本控制元数据直接访问：.git/config、.git/HEAD。
+	// datacon 实测 fn 148 / fp 0。
+	//
+	// 与 .svn 拆为两条：hint 会被当作「全部 OR 分支必然出现」的必需
+	// 字面量，合并写法下 hint 只能填一个，另一分支会被门控整体拦下。
+	{regexp.MustCompile(`(?i)(?:^|/)\.git/(?:config|head|index|logs/head)$`), 4, "owasp:path_traversal:025", ".git/"},
+	// SSH 私钥与授权文件直接访问。
+	// datacon 实测 fn 12 / fp 1。
+	{regexp.MustCompile(`(?:^|/)\.ssh/(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|authorized_keys)$`), 5, "owasp:path_traversal:026", ".ssh/"},
+	// 站点备份归档直接访问：backup.tar.gz、www.tar.gz、db.sql 等。
+	// datacon 实测黑 32 / 白 0。
+	//
+	// hint 留空：多个前缀与多个归档扩展名都是 OR，不存在「全部分支必然
+	// 出现」的字面量，填任一分支值都会让其余分支被门控拦死。家族门控由
+	// famPathTrav.orNeedles 的 backup./www./db./dump. 承担。
+	{regexp.MustCompile(`(?i)(?:^|/)(?:backup|www|db|dump)\.(?:zip|tar\.gz|tgz|rar|sql|7z)$`), 4, "owasp:path_traversal:027", ""},
+	// 参数值整体由两段以上上级目录构成（DedeCMS carbuyaction.php?code=../../）：
+	// 该值不指向任何合法文件，只用于探测目录规范化解码差异。
+	// 单段（foldername=../）保留在正常上传业务中，故要求两段以上。
+	// datacon 实测黑 12 / 白 0。
+	{regexp.MustCompile(`(?i)(?:^|[?&][\w.-]+=)(?:\.\./){2,}(?:&|;|$)`), 5, "owasp:path_traversal:028", ""},
+	// Ivanti Connect Secure 门户脚本目录穿越：/vpn/../vpns/portal/scripts/
+	// 被用于访问或写入门户 CGI 脚本（CVE-2023-46805 利用链）。
+	// 白侧同一门户的 .xml 会话文件不在 scripts 目录，故只限定该子目录。
+	// datacon 实测黑 4 / 白 0。
+	{regexp.MustCompile(`(?i)/vpn/\.{1,2}/vpns/portal/scripts/`), 5, "owasp:path_traversal:029", ""},
+	// Subversion 元数据直接访问：.svn/entries 泄漏仓库路径与提交者。
+	// datacon 实测 fn 5 / fp 0。
+	{regexp.MustCompile(`(?i)(?:^|/)\.svn/(?:entries|wc\.db)$`), 4, "owasp:path_traversal:030", ".svn/"},
+	// 一级目录下的 .env 直接访问（/config/.env、/api/.env）。
+	// 全语料一级目录 /x/.env 黑 1005 / 白 49，是 .env 家族的主力形态；
+	// 深层（/a/b/.env）黑 1 / 白 159 已排除，不在本规则与 024 的覆盖范围内。
+	//
+	// 后缀白名单不含 production/prod/staging/staging/dev/local/dist/test：
+	// 一级目录下这些命名是框架公开环境文件（/config/.env.production 白 8 /
+	// 黑 1，/config/.env.staging 白 12 / 黑 0），收录即净负收益。
+	// 根目录同名后缀由 024 保留（根目录为纯黑形态）。
+	//
+	// 尾随 %20（归一化为单个尾空格）是一级目录下的真实绕过形态：
+	// /lib/.env%20 等黑 12 条，白侧 5 条经逐条比对为同族扫描器标签噪声
+	// （伪浏览器 UA、同款 0x%5B%5D= 探测体），净收益 +7，故只对裸 .env
+	// 容忍一个尾空格；带后缀形态不收，避免扩大未统计的面。
+	{regexp.MustCompile(`(?i)^/[^/]+/\.env(?:\.(?:bak|backup|old|save|swp|orig|stage|development|config|project|log|asp)|[ ])?$`), 5, "owasp:path_traversal:031", ".env"},
 }
 
 func checkPathTraversal(s string, threshold int, gate *scanGate) (OWASPHit, bool) {

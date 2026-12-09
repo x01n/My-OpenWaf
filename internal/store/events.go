@@ -97,6 +97,11 @@ type AccessLog struct {
 	RequestBodyTruncated bool   `gorm:"default:false" json:"request_body_truncated"`
 	RequestSize          int64  `gorm:"default:0" json:"request_size"`
 	ResponseHeaders      string `gorm:"type:text" json:"response_headers"`
+	// ResponseBodyPreview 是上游响应体的脱敏预览，上限与请求体一致（8192 字节）。
+	// 只对已被代理完整缓冲进内存的响应有效：流式响应（SSE、大文件、WebSocket）
+	// 不进入内存实体，此时保持空串并由 ResponseBodyTruncated 标记未采集。
+	ResponseBodyPreview   string `gorm:"type:text" json:"response_body_preview"`
+	ResponseBodyTruncated bool   `gorm:"default:false" json:"response_body_truncated"`
 
 	HTTPProtocol         string `gorm:"size:32" json:"http_protocol"`
 	UpstreamHTTPProtocol string `gorm:"size:32" json:"upstream_http_protocol"`
@@ -125,6 +130,11 @@ type AccessLog struct {
 	VisitorFusionReasons            string `gorm:"size:1024" json:"visitor_fusion_reasons"`
 
 	ZeroRTT bool `gorm:"default:false" json:"zero_rtt"`
+
+	// DetectionDegraded 记录本次请求因检测并发额度不足而降级的阶段名，
+	// 逗号分隔；空串表示检测完整执行。降级不改变判定结果，但检测强度下降，
+	// 必须可检索，否则并发上限的副作用在生产上不可见。
+	DetectionDegraded string `gorm:"size:255" json:"detection_degraded"`
 
 	UpstreamLatencyMs int64 `gorm:"default:0" json:"upstream_latency_ms"`
 	ResponseSize      int64 `gorm:"default:0" json:"response_size"`

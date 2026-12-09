@@ -3,6 +3,7 @@ package adminweb
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"strings"
 	"sync"
 )
@@ -48,10 +49,15 @@ func isImmutableAsset(name string) bool {
 /**
  * 静态资源压缩缓存。
  *
- * 构建产物在一份进程内不可变，因此 gzip 结果按资源名缓存一次即可；
- * 用 sync.Map 而非加锁 map，让并发首访不同资源互不阻塞。
+ * 每个资源名仅保留一个内容摘要与压缩结果，不常驻原文或累积历史版本。
+ * 命中时核对摘要，避免磁盘更新及不同文件系统的同名资源串用。
  */
-var gzipCache sync.Map // map[string][]byte
+var gzipCache sync.Map // map[string]gzipCacheEntry
+
+type gzipCacheEntry struct {
+	digest [sha256.Size]byte
+	packed []byte
+}
 
 /** gzipCompress 以 BestCompression 压缩数据，与 PoW 资产的处理保持一致。 */
 func gzipCompress(data []byte) []byte {
@@ -79,16 +85,23 @@ func CompressedBody(name string, data []byte) (body []byte, encoding string) {
 	if !isCompressible(name) || len(data) < gzipMinSize {
 		return data, ""
 	}
+	digest := sha256.Sum256(data)
 	if cached, ok := gzipCache.Load(name); ok {
-		if packed, typeOK := cached.([]byte); typeOK {
-			return packed, "gzip"
+		if entry := cached.(gzipCacheEntry); entry.digest == digest {
+			if entry.packed == nil {
+				return data, ""
+			}
+			return entry.packed, "gzip"
 		}
 	}
 	packed := gzipCompress(data)
+	if len(packed) >= len(data) {
+		packed = nil
+	}
+	gzipCache.Store(name, gzipCacheEntry{digest: digest, packed: packed})
 	if packed == nil {
 		return data, ""
 	}
-	gzipCache.Store(name, packed)
 	return packed, "gzip"
 }
 

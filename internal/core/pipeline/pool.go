@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"My-OpenWaf/internal/core/action"
+	"My-OpenWaf/internal/pluginenv"
 	"My-OpenWaf/internal/waf/bot/tlsfp"
 )
 
@@ -53,6 +54,9 @@ func ReleaseCtx(ctx *RequestCtx) {
 	ctx.Body = nil
 	ctx.ContentType = ""
 	ctx.TLS = tlsfp.TLSClientFingerprint{}
+	ctx.Protocol = ""
+	ctx.PluginEnv = pluginenv.Env{}
+	ctx.SkipPhases = nil
 	ctx.AntiReplayTTL = 0
 	ctx.AntiReplayConsumedNonce = ""
 	ctx.QueryParams = nil
@@ -69,8 +73,23 @@ func ReleaseCtx(ctx *RequestCtx) {
 		ctx.matcherHeaders = nil
 	}
 	ctx.BotScoreResult = nil
+	// 降级阶段名保留底层数组复用；异常增长时整体丢弃，避免大切片常驻池中。
+	if ctx.DetectionDegraded != nil {
+		if cap(ctx.DetectionDegraded) > maxPooledObserveHitsCap {
+			ctx.DetectionDegraded = nil
+		} else {
+			ctx.DetectionDegraded = ctx.DetectionDegraded[:0]
+		}
+	}
 	ctx.requestMutation = nil
+	ctx.RequestMutationReadOnly = false
 	ctx.responseMutations = nil
+	// 观察命中由引擎每请求回填，归还前必须清空：与 ProcessResult 共享底层
+	// 数组只是同一请求内的只读共享，跨请求复用会让下一个请求读到旧命中。
+	ctx.ObserveHits = nil
+	// 复核回调由引擎每请求注入，归还池前必须清空，避免跨请求泄漏。
+	ctx.blockedReviewer = nil
+	ctx.blockedReviewed = false
 	if ctx.phaseObserveHits != nil {
 		if cap(ctx.phaseObserveHits) > maxPooledObserveHitsCap {
 			ctx.phaseObserveHits = nil

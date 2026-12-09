@@ -48,6 +48,7 @@ import (
 	dpmetrics "My-OpenWaf/internal/dataplane/metrics"
 	dptlsfp "My-OpenWaf/internal/dataplane/tlsfp"
 	"My-OpenWaf/internal/imagery"
+	"My-OpenWaf/internal/netcfg"
 	"My-OpenWaf/internal/observability"
 	"My-OpenWaf/internal/pkg/logger"
 	"My-OpenWaf/internal/pkg/memreclaim"
@@ -106,6 +107,10 @@ func httpTraceLevel(level string) stats.Level {
 }
 
 func http2ServerFactoryOptions(cfg snapshotpkg.HTTP2Config) []shconfig.Option {
+	// MaxHandlers 刻意不在这个列表里：上游 x01n/http2@v0.3.0 的
+	// config.MaxHandlers 只有字段声明（标注 TODO: implement），server 端没有
+	// 任何消费点，传进去也只是死配置。实际限制由数据面 handler 闸门承担，
+	// 见 buildDataServerWithHTTP3Plans 中的 NewMaxHandlerLimiter。
 	return []shconfig.Option{
 		shconfig.WithReadTimeout(time.Duration(cfg.ReadTimeoutSeconds) * time.Second),
 		shconfig.WithDisableKeepAlive(cfg.DisableKeepalive),
@@ -400,6 +405,7 @@ func Run() {
 	// KV 复用 RedisKV，Redis 不可用时脚本侧 kv.available() 返回 false，
 	// 策略降级而非站点不可用。
 	luaEngine := luaplugin.NewEngine(rt.RedisKV, logger.New("lua_plugin"))
+	luaEngine.SetExecutionConcurrency(rt.Config.LuaPluginPoolSize, 0)
 	eng.SetLuaPlugins(luaEngine)
 
 	// QuickJS engine 是进程生命周期资源。脚本集合由 immutable snapshot 持有，
@@ -410,7 +416,7 @@ func Run() {
 	ensureJSEngine := func(scripts []*jsplugin.Script) error {
 		jsEngineMu.Lock()
 		defer jsEngineMu.Unlock()
-		current, err := ensureJSPluginEngine(jsEngine, scripts)
+		current, err := ensureJSPluginEngine(jsEngine, scripts, rt.RedisKV, rt.Config.JSPluginPoolSize)
 		if err != nil {
 			return err
 		}
@@ -423,7 +429,7 @@ func Run() {
 		if jsEngine != nil {
 			return jsEngine
 		}
-		current, err := ensureJSPluginEngineForDryRun(nil)
+		current, err := ensureJSPluginEngineForDryRun(nil, rt.RedisKV, rt.Config.JSPluginPoolSize)
 		if err != nil {
 			return nil
 		}
@@ -502,9 +508,24 @@ func Run() {
 			WAFBlocks:     s.WAFBlocks,
 			WAFObserves:   s.WAFObserves,
 			BuiltinHits:   s.BuiltinHits,
-			UptimeSec:     s.UptimeSec,
-			UniqueIPs:     s.UniqueIPs,
-			AttackIPs:     s.AttackIPs,
+			// 检测降级计数：并发上限生效时唯一能解释「检测变弱」的指标。
+			DetectionDegraded: s.DetectionDegraded,
+			// 入站连接上限拒绝数：限流生效与内核/上游故障的区分信号。
+			InboundConnectionsRejected: s.InboundConnectionsRejected,
+			// HTTP/2 handler 并发闸门拒绝数：max_handlers 生效的区分信号。
+			HTTP2HandlersRejected: s.HTTP2HandlersRejected,
+			UptimeSec:             s.UptimeSec,
+			UniqueIPs:             s.UniqueIPs,
+			AttackIPs:             s.AttackIPs,
+
+			WebSocketConnectionsTotal:    s.WebSocketConnectionsTotal,
+			WebSocketConnectionsActive:   s.WebSocketConnectionsActive,
+			WebSocketConnectionsRejected: s.WebSocketConnectionsRejected,
+			WebSocketMessagesInspected:   s.WebSocketMessagesInspected,
+			WebSocketInspectHits:         s.WebSocketInspectHits,
+			WebSocketTruncated:           s.WebSocketTruncated,
+			WebSocketDeflateFailures:     s.WebSocketDeflateFailures,
+			WebSocketResponseObserves:    s.WebSocketResponseObserves,
 		}
 	})
 	promMetrics.SetUpstreamMetricsProvider(func() observability.UpstreamMetricsSnapshot {
@@ -805,7 +826,7 @@ func Run() {
 			if lm.Has(name) {
 				continue
 			}
-			h3Srv := newHTTP3ServerFromPlan(plan, newSn, log.With(slog.String("proto", "h3"), slog.String("udp_bind", plan.Bind)))
+			h3Srv := newHTTP3ServerFromPlan(plan, newSn, log.With(slog.String("proto", "h3"), slog.String("udp_bind", plan.Bind)), dpOpts.Metrics)
 			lm.AddWithTag(name, h3Srv, plan.Tag)
 			if err := lm.StartOne(name); err != nil {
 				log.Error("hot-started HTTP/3 listener failed", slog.String("name", name), slog.Any("err", err))
@@ -1049,7 +1070,7 @@ func Run() {
 	adminSrv.GET("/healthz", hc.LivenessHandler())
 	adminSrv.GET("/readyz", hc.ReadinessHandler())
 	adminSrv.GET("/status", hc.StatusHandler())
-	adminSrv.GET("/metrics", observability.PrometheusHandler(promMetrics))
+	adminSrv.GET("/metrics", dataPlanePrometheusHandler(promMetrics, metrics))
 	acmeStore := adminsystem.NewACMEManagerStore(repos.SystemSettings, repos.Certificate, reload, logger.New("acme"))
 	dpOpts.ACMEChallengeResponse = acmeStore.GetChallengeResponse
 	go acmeStore.RenewLoop(acmeCtx, 12*time.Hour)
@@ -1101,7 +1122,7 @@ func Run() {
 			lm.AddHertzWithTag(name, srv, tag)
 		}
 		for name, plan := range http3Plans {
-			h3Srv := newHTTP3ServerFromPlan(plan, sn, log.With(slog.String("proto", "h3"), slog.String("udp_bind", plan.Bind)))
+			h3Srv := newHTTP3ServerFromPlan(plan, sn, log.With(slog.String("proto", "h3"), slog.String("udp_bind", plan.Bind)), metrics)
 			lm.AddWithTag(name, h3Srv, plan.Tag)
 			log.Info("HTTP/3 QUIC listener registered",
 				slog.String("name", name),
@@ -1501,7 +1522,7 @@ func buildDataServer(siteRT snapshotpkg.SiteRuntime, sn *snapshotpkg.Snapshot, d
 }
 
 func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotpkg.Snapshot, dpOpts dataplane.Options, http3Plans map[string]http3ServerPlan) *server.Hertz {
-	network, _ := snapshotpkg.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, siteRT.NetworkDefaults, siteRT.TLSDefaults)
+	network, _ := snapshotpkg.EffectiveSiteNetwork(siteRT.Site.ALPN, siteRT.Site.Network, siteRT.NetworkDefaults)
 	http2cfg := effectiveHTTP2Config(sn)
 	http3Enabled := effectiveHTTP3Enabled(siteRT)
 	http3AltSvc, http3AltSvcEnabled := buildHTTP3AltSvcAdvertisementWithPlans(siteRT, sn, http3Plans)
@@ -1510,7 +1531,16 @@ func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotp
 		network = "tcp6"
 	}
 
-	rawLn, err := net.Listen(network, siteRT.Bind)
+	// TCP 调优参数（TCP_NODELAY / TCP_CONGESTION / SO_KEEPALIVE）经 Control
+	// 回调设置在 listen socket 上，accept 出的连接自动继承；参数变化由
+	// siteListenerFingerprint 感知并重建监听（半热生效）。
+	listenCfg := net.ListenConfig{
+		KeepAlive: keepAlivePeriod(siteRT.NetworkParams.TCP),
+	}
+	if control := netcfg.ListenerControl(siteRT.NetworkParams.TCP); control != nil {
+		listenCfg.Control = control
+	}
+	rawLn, err := listenCfg.Listen(context.Background(), network, siteRT.Bind)
 	if err != nil {
 		slog.Error("data listener bind failed",
 			slog.String("bind", siteRT.Bind),
@@ -1518,6 +1548,20 @@ func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotp
 			slog.Any("err", err),
 		)
 		return nil
+	}
+	// 在飞连接上限：包在最内层，超限连接在 TLS 握手与 HTTP 解析之前就被
+	// 关闭。明文与 TLS 监听共用同一份配置，0 表示不限制。拒绝回调接到
+	// 数据面指标，使限流在 /metrics 与面板上可归因。
+	if maxIncoming := siteRT.NetworkParams.TCP.MaxIncomingConnections; maxIncoming > 0 {
+		var onReject func()
+		if dpOpts.Metrics != nil {
+			onReject = dpOpts.Metrics.RecordInboundConnectionRejected
+		}
+		rawLn = dataplane.NewMaxConnListener(rawLn, maxIncoming, onReject)
+		slog.Info("inbound connection limit enabled",
+			slog.String("bind", siteRT.Bind),
+			slog.Int("max_incoming_connections", maxIncoming),
+		)
 	}
 
 	// TLS 由 Hertz standard transporter 处理，避免手动 tls.NewListener 后 ALPN 分派失效。
@@ -1555,7 +1599,7 @@ func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotp
 
 	transporter := standard.NewTransporter
 	if siteRT.Site.TLSEnabled {
-		transporter = dataplane.NewFixURITLSTransporter
+		transporter = dataplane.NewFixURITLSTransporterWithObserver(transportMetricsObserver(dpOpts.Metrics))
 	}
 
 	opts := []config.Option{
@@ -1606,17 +1650,31 @@ func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotp
 		)
 	}
 	http2Enabled := dataServerHTTP2Enabled(siteRT, tlsCfg)
+	// 明文监听没有 ALPN，http2_enabled 只有在显式注册 h2c 后才生效：
+	// Hertz 需要 WithH2C(true) 才会在连接建立时嗅探 HTTP/2 连接前缀，
+	// 并且必须同时注册 h2 协议工厂，否则嗅探命中后没有实现可服务。
+	// 站点级 alpn 只作用于 TLS 协商，无法表达明文协议，因此这里只跟随
+	// 全局网络配置 http2_enabled，与文档「:80 支持 h2c」的声明对齐。
+	h2cEnabled := !siteRT.Site.TLSEnabled && siteRT.NetworkDefaults.HTTP2Enabled
+	http2Registered := http2Enabled || h2cEnabled
 	if http2Enabled {
 		opts = append(opts, server.WithALPN(true))
 	}
+	if h2cEnabled {
+		opts = append(opts, server.WithH2C(true))
+	}
 	srv := server.Default(opts...)
-	if http2Enabled {
+	if http2Registered {
 		srv.AddProtocol("h2", shfactory.NewServerFactory(http2ServerFactoryOptions(http2cfg)...))
-		slog.Info("HTTP/2 protocol factory registered", slog.String("bind", siteRT.Bind))
+		slog.Info("HTTP/2 protocol factory registered",
+			slog.String("bind", siteRT.Bind),
+			slog.Bool("alpn_h2", http2Enabled),
+			slog.Bool("h2c", h2cEnabled),
+		)
 	}
 	o := dpOpts
 	o.Bind = siteRT.Bind
-	o.StreamCloseNotifyDisabled = !http2Enabled
+	o.StreamCloseNotifyDisabled = !http2Registered
 	handler := dataplane.Handler(o)
 
 	if http3AltSvcEnabled {
@@ -1633,6 +1691,27 @@ func buildDataServerWithHTTP3Plans(siteRT snapshotpkg.SiteRuntime, sn *snapshotp
 			}
 			origHandler(ctx, c)
 		}
+	}
+
+	// HTTP/2 handler 并发闸门：上游 x01n/http2@v0.3.0 的 MaxHandlers 未被实现
+	// （config/option.go 标注 TODO: implement，server 端无消费点），max_handlers
+	// 只能在这里生效。只在确实注册了 h2 协议栈的监听上启用：该字段属于
+	// http2_config，h1-only 监听不存在 h2 handler goroutine。h2c 与 TLS-ALPN h2
+	// 共用同一个 Hertz handler，因此闸门对该监听上的 h1 请求同样生效。
+	// 位置在最外层（Alt-Svc 补充之后），使拒绝发生在任何 WAF 处理之前；
+	// 0（默认）时原样透传，不增加任何开销。
+	if maxHandlers := http2cfg.MaxHandlers; http2Registered && maxHandlers > 0 {
+		var onReject func()
+		if dpOpts.Metrics != nil {
+			onReject = dpOpts.Metrics.RecordHTTP2HandlerRejected
+		}
+		handler = dataplane.NewMaxHandlerLimiter(handler, maxHandlers, onReject)
+		slog.Info("http2 handler concurrency limit enabled",
+			slog.String("bind", siteRT.Bind),
+			slog.Int("max_handlers", maxHandlers),
+			slog.Bool("alpn_h2", http2Enabled),
+			slog.Bool("h2c", h2cEnabled),
+		)
 	}
 
 	srv.NoRoute(dataplane.HandlerForBind(siteRT.Bind, handler))
@@ -1697,7 +1776,7 @@ func buildListenerTLS(siteRT snapshotpkg.SiteRuntime, sn *snapshotpkg.Snapshot) 
 	}
 
 	minTLSVersion, maxTLSVersion, cipherSuiteNames := snapshotpkg.EffectiveSiteTLS(site.MinTLSVersion, site.MaxTLSVersion, site.CipherSuites, siteRT.TLSDefaults)
-	_, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, siteRT.NetworkDefaults, siteRT.TLSDefaults)
+	_, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, siteRT.NetworkDefaults)
 
 	// 解析 TLS 版本上下界。
 	minVer := snapshotpkg.ParseTLSVersion(minTLSVersion)
@@ -2006,9 +2085,26 @@ func tlsCertificateFingerprintMaterial(cert tls.Certificate) string {
 }
 
 // siteListenerFingerprint 生成短哈希；只要该 bind 级监听发生任何变化，哈希即改变。
+/**
+ * keepAlivePeriod 根据 TCP 调优参数计算 keepalive 周期。
+ * false 返回 -1（禁用 keepalive 探测）。
+ *
+ * @param cfg TCP 调优参数。
+ * @return keepalive 周期。
+ */
+func keepAlivePeriod(cfg netcfg.TCPConfig) time.Duration {
+	if cfg.KeepAlive {
+		return 30 * time.Second
+	}
+	return -1
+}
+
 func siteListenerFingerprint(bind string, sn *snapshotpkg.Snapshot) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "bind=%s", bind)
+	// 全局网络参数参与指纹：TCP 调优设置在 listen socket 上（accept 继承），
+	// 参数变更必须重建监听才能作用于新连接，语义为半热生效（在途连接优雅 Shutdown）。
+	fmt.Fprintf(h, " network_params=%s", sn.NetworkParams.Fingerprint())
 
 	runtimes := make([]snapshotpkg.SiteRuntime, 0)
 	seenSites := make(map[uint]struct{})
@@ -2033,7 +2129,7 @@ func siteListenerFingerprint(bind string, sn *snapshotpkg.Snapshot) string {
 	})
 	for _, rt := range runtimes {
 		site := rt.Site
-		effectiveNetwork, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, rt.NetworkDefaults, rt.TLSDefaults)
+		effectiveNetwork, effectiveALPN := snapshotpkg.EffectiveSiteNetwork(site.ALPN, site.Network, rt.NetworkDefaults)
 		effectiveMinTLS, effectiveMaxTLS, effectiveCiphers := snapshotpkg.EffectiveSiteTLS(site.MinTLSVersion, site.MaxTLSVersion, site.CipherSuites, rt.TLSDefaults)
 		fmt.Fprintf(h, " site=%d tls=%v network=%s min=%s max=%s alpn=%s", site.ID, rt.Site.TLSEnabled, effectiveNetwork, effectiveMinTLS, effectiveMaxTLS, effectiveALPN)
 		fmt.Fprintf(h, " http3_enabled=%v http3_bind=%s http3_per_port=%v ciphers=%s curves=%s prefer_server_cipher_suites=%v session_tickets_enabled=%v self_signed_on_ip=%v",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -173,6 +174,16 @@ func PutProtectionSettings(repo *repository.SystemSettingsRepo, reload func() er
 			}
 			cfg.SkipPathByPhase = s
 		}
+		// 全局 WebSocket Origin 允许列表与站点级共用同一校验口径：
+		// 必须是 http(s)://host[:port] 数组，非法条目在持久化前拒绝。
+		if present["websocket_allowed_origins"] {
+			normalized, err := store.NormalizeWebSocketAllowedOrigins(cfg.WebSocketAllowedOrigins)
+			if err != nil {
+				c.JSON(400, map[string]string{"error": err.Error()})
+				return
+			}
+			cfg.WebSocketAllowedOrigins = normalized
+		}
 
 		challengePresent := map[string]bool{
 			"captcha_type":            present["captcha_type"],
@@ -199,6 +210,10 @@ func PutProtectionSettings(repo *repository.SystemSettingsRepo, reload func() er
 				return
 			}
 			cfg.ChainSteps = steps
+		}
+		if err := validateRuntimeAlignedConfig(&cfg, present); err != nil {
+			c.JSON(400, map[string]string{"error": err.Error()})
+			return
 		}
 
 		actionFields := map[string]struct {
@@ -313,6 +328,63 @@ func validateRateLimitConfig(cfg store.ProtectionConfig, present map[string]bool
 	}
 	if err := cfg.ValidateRateLimits(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateRuntimeAlignedConfig 拒绝会被运行时静默归一化的配置值。
+//
+// 运行时（EffectiveDetectionConcurrency / wsInspectionPolicyForRuntime /
+// NormalizePhaseOrder）对越界或未知取值采取截断/回退策略；管理端若原样
+// 持久化，GET 回显值就会与实际生效值不一致。写入路径在这里统一返回 400。
+//
+// phase_order 仅在本次提交了该字段时做严格校验；未提交时只把库里的旧值
+// 归一化写回，避免存量数据因无关字段更新而无法保存。
+func validateRuntimeAlignedConfig(cfg *store.ProtectionConfig, present map[string]bool) error {
+	if present["detection_max_concurrency"] || present["detection_concurrency_wait_ms"] {
+		if err := cfg.ValidateDetectionConcurrency(); err != nil {
+			return err
+		}
+	}
+	if present["websocket_response_action"] {
+		normalized, ok := store.NormalizeWebSocketResponseAction(cfg.WebSocketResponseAction)
+		if !ok {
+			return errors.New("invalid websocket_response_action")
+		}
+		cfg.WebSocketResponseAction = normalized
+	}
+	if present["websocket_overflow_action"] {
+		normalized, ok := store.NormalizeWebSocketOverflowAction(cfg.WebSocketOverflowAction)
+		if !ok {
+			return errors.New("invalid websocket_overflow_action")
+		}
+		cfg.WebSocketOverflowAction = normalized
+	}
+	limits := []struct {
+		field string
+		value int
+		max   int
+	}{
+		{field: "websocket_max_frame_bytes", value: cfg.WebSocketMaxFrameBytes, max: store.MaxWebSocketInspectionBytes},
+		{field: "websocket_max_message_bytes", value: cfg.WebSocketMaxMessageBytes, max: store.MaxWebSocketInspectionBytes},
+		{field: "websocket_max_fragments", value: cfg.WebSocketMaxFragments, max: store.MaxWebSocketFragments},
+	}
+	for _, limit := range limits {
+		if !present[limit.field] {
+			continue
+		}
+		if limit.value < 0 || limit.value > limit.max {
+			return fmt.Errorf("%s must be between 0 and %d", limit.field, limit.max)
+		}
+	}
+	if present["phase_order"] {
+		normalized, err := store.ValidatePhaseOrder(cfg.PhaseOrder)
+		if err != nil {
+			return err
+		}
+		cfg.PhaseOrder = normalized
+	} else {
+		cfg.PhaseOrder = store.NormalizePhaseOrder(cfg.PhaseOrder)
 	}
 	return nil
 }

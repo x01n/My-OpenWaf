@@ -341,6 +341,7 @@ end
 | `POST /sites` | `dynamic_decrypt_cache_ttl` | body | int | 否 | 0–1800 秒 |
 | `POST /sites` | `upstream_tls_client_cert_pem`/`_key_pem` | body | *string | 否 | 必须成对；单字段 ≤256 KiB |
 | `POST /sites` | `cc_rules` | body | array 或字符串 | 否 | 显式给出即 `shared.ValidateCCRules` |
+| `POST /sites` / `POST /sites/:id/update` | `forwarding_rules` | body | text | 否 | JSON 数组文本；`store.NormalizeSiteForwardingRules` 规范化；≤64 条；前缀非 `/`、无 `?`/`#`/内部 `//`；启用规则必须带上游；上游走 `ValidateSiteUpstreamURLs`；mTLS 证书与私钥必须成对 |
 | `POST /sites/:id/update` | 各字段 | body | — | 否 | 先取原对象再绑定，缺省字段保留 |
 | `POST /sites/:id/listeners` | `bind` | body | string | 是 | 缺失 400 `bind is required` |
 | `POST /sites/:id/listeners/:lid/update` | `lid` | path | uint | 是 | 与 `id` 联合定位 |
@@ -369,6 +370,7 @@ end
 | `cert_id` | *uint | 模型 | 未配置时因 `omitempty` 不出键 |
 | `policy_id` | *uint | 模型 | null 表示未绑定策略，运行时回落默认策略 |
 | `upstream_tls_client_key_pem` | — | 被清空 | 任何响应中都不出现，指针字段置 nil 后 `omitempty` 省略 |
+| `forwarding_rules` | text | 模型 | JSON 数组文本；响应中规则私钥置 nil 并带 `upstream_tls_client_key_set` 标记（`forwarding.go:180-192`） |
 | `created_at`/`updated_at` | time | 模型 | GORM 自动维护 |
 | `deleted_at` | — | `json:"-"` | 软删除列不外泄 |
 | `listener_id`、`forwarding_profile_id`、`inherit_listener_cert` | — | 模型 | legacy 字段，`omitempty`，仅迁移兼容 |
@@ -396,6 +398,9 @@ end
 | 400 | 客户端 IP 头顺序非法 | `invalid client_ip_header_order` | `site.go:472-474` |
 | 400 | 动态 JS 模式或 TTL 越界 | `dynamic_js_mode must be one of: all, paths`、TTL 0–1800 | `site.go:29-30` |
 | 400 | 上游 mTLS 证书与私钥不成对 | `…must be provided together` 或超 256 KiB | `site.go:31`、`site.go:50-57` |
+| 400 | 路径转发规则非法 | `forwarding_rules …`：非数组、超 64 条、前缀缺失/为 `/`/含 `?`/`#`/内部 `//`、重复前缀、启用但无上游 | `forwarding.go:15-32` |
+| 400 | 路径转发规则上游或 Host 非法 | `rule "/x": …` 包裹 `ValidateSiteUpstreamURLs`/`ValidateSiteUpstreamHost` 文案 | `site_forwarding.go:52-86` |
+| 400 | 路径转发规则 mTLS 不成对 | `rule "/x": …must be provided together` 或超 256 KiB | `site_forwarding.go:96-138` |
 | 400 | 启用 TLS 但证书缺失或配对失败 | `shared.ValidateSiteTLSCertificate` 文案 | `site.go:236-239` |
 | 400 | 监听器 `bind` 缺失 | `bind is required` | `listener.go:86-89` |
 | 401 | 缺失/非法 Authorization 头 | `missing Authorization header` | `middleware.go:56-67` |
@@ -645,6 +650,7 @@ SITEH --> SEC["internal/security"]
 | 上游 | `max_body_bytes` | 10485760 | 10 MiB |
 | 上游 | `upstream_tls_skip_verify` | `false` | 生产不建议开启 |
 | 上游 | `upstream_tls_server_name` | 空 | 显式 SNI |
+| 转发 | `forwarding_rules` | 空 | JSON 数组；最长前缀优先、剥离前缀转发；≤64 条 |
 | 维护 | `maintenance_enabled` | `false` | 命中返回维护页 |
 | 维护 | `maintenance_status` | 503 | 可改写 |
 | 拦截 | `block_status` | 403 | 自定义拦截状态码 |
