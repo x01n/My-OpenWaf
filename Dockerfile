@@ -7,7 +7,7 @@ RUN npm install --global "$(node -p 'require("./package.json").packageManager')"
 COPY frontend/ ./
 RUN mkdir -p /app/internal/core/adminweb/dist
 RUN pnpm run build
-FROM golang:1.27.3-alpine AS backend
+FROM golang:1.27.4-alpine AS backend
 RUN apk add --no-cache gcc musl-dev
 WORKDIR /app
 COPY go.mod go.sum ./
