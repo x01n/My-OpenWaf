@@ -16,7 +16,7 @@ RUN go mod download
 COPY . .
 COPY --from=frontend /app/frontend/out ./internal/core/adminweb/dist
 RUN CGO_ENABLED=1 go build -tags=quickjs -ldflags="-s -w" -o /app/bin/my-openwaf ./cmd/...
-FROM alpine:3.21
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata font-dejavu libwebp-dev
 WORKDIR /app
 COPY --from=backend /app/bin/my-openwaf /app/my-openwaf
